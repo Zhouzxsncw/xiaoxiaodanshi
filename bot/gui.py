@@ -1,11 +1,13 @@
 import ctypes
 import os
 import queue
+import shutil
 import signal
 import subprocess
 import sys
 import tkinter as tk
 import webbrowser
+from pathlib import Path
 from tkinter import messagebox, ttk
 
 from .util import (
@@ -20,6 +22,7 @@ from .util import (
 
 ACCOUNTS_FILE = CONFIG_DIR / "accounts.json"
 DASHBOARD_URL = "http://127.0.0.1:8765"
+UI_FONT = "Microsoft YaHei UI" if os.name == "nt" else "Noto Sans CJK SC"
 ACCOUNTS_NOTE = "多账号配置（账号/密码仅保存在本机）。新增账号可在启动器里操作。"
 
 
@@ -41,6 +44,29 @@ def read_accounts():
 
 def write_accounts(accounts):
     save_json(ACCOUNTS_FILE, {"_note": ACCOUNTS_NOTE, "accounts": accounts})
+
+
+def _ensure_chrome():
+    if os.name != "nt":
+        return True
+    if shutil.which("chrome"):
+        return True
+    roots = [
+        os.environ.get("PROGRAMFILES"),
+        os.environ.get("PROGRAMFILES(X86)"),
+        os.environ.get("LOCALAPPDATA"),
+    ]
+    for root in roots:
+        if not root:
+            continue
+        exe = Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe"
+        if exe.exists():
+            return True
+    messagebox.showerror(
+        "缺少 Google Chrome",
+        "未找到 Google Chrome。\n请先安装 Chrome，机器人使用本机 Chrome 登录游戏。",
+    )
+    return False
 
 
 def _spawn(args):
@@ -111,7 +137,7 @@ class Launcher(tk.Tk):
         outer = ttk.Frame(self, padding=16)
         outer.pack(fill="both", expand=True)
 
-        title = ttk.Label(outer, text="小小丹师 · 自动挂机", font=("Noto Sans CJK SC", 15, "bold"))
+        title = ttk.Label(outer, text="小小丹师 · 自动挂机", font=(UI_FONT, 15, "bold"))
         title.pack(anchor="w")
         ttk.Label(
             outer,
@@ -142,6 +168,7 @@ class Launcher(tk.Tk):
         row = ttk.Frame(outer)
         row.pack(fill="x", pady=10)
         ttk.Button(row, text="添加账号", command=self.add_account).pack(side="left")
+        ttk.Button(row, text="登录所选账号", command=self.login_selected).pack(side="left", padx=8)
         ttk.Button(row, text="删除选中", command=self.delete_account).pack(side="left", padx=8)
         ttk.Button(row, text="打开数据目录", command=self.open_data_dir).pack(side="right")
 
@@ -327,6 +354,21 @@ class Launcher(tk.Tk):
         y = self.winfo_rooty() + (self.winfo_height() - win.winfo_height()) // 2
         win.geometry(f"+{max(0, x)}+{max(0, y)}")
 
+    def login_selected(self):
+        name = self._selected()
+        if not name:
+            messagebox.showinfo("提示", "请先在列表中选择一个账号")
+            return
+        if self.is_running():
+            messagebox.showinfo("提示", "请先点击“停止”，再登录所选账号，避免占用同一 Chrome 配置。")
+            return
+        if not _ensure_chrome():
+            return
+        if self.proc_web is None or self.proc_web.poll() is not None:
+            self.proc_web = _spawn(["web", "--port", "8765"])
+        _spawn(["login", "--account", name])
+        self.set_status(f"正在为 {name} 打开登录窗口；验证码可通过面板处理。")
+
     def delete_account(self):
         name = self._selected()
         if not name:
@@ -365,12 +407,15 @@ class Launcher(tk.Tk):
         if read_accounts():
             self.start_all()
         else:
-            self.set_status("首次使用：请点击“添加账号”输入账号和密码（只需输入一次）。")
+            self.set_status("首次使用：请添加账号并输入账号密码（只需输入一次）。")
+            self.after(300, self.add_account)
 
     def start_all(self):
         if not read_accounts():
             messagebox.showinfo("提示", "请先添加账号")
             self.set_status("尚未添加账号")
+            return
+        if not _ensure_chrome():
             return
         if self.proc_web is None or self.proc_web.poll() is not None:
             self.proc_web = _spawn(["web", "--port", "8765", "--open"])

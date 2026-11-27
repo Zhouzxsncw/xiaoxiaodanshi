@@ -10,3 +10,6 @@ legacy-windows/
 agent/runtime_dump/
 screenshots/
 agent/
+build/
+dist/
+.venv-win/
