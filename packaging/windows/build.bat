@@ -26,7 +26,7 @@ if errorlevel 1 goto :fail
 if not exist dist\XiaoXiaoDanShi\config mkdir dist\XiaoXiaoDanShi\config
 copy /Y config\automation.json dist\XiaoXiaoDanShi\config\ >nul
 copy /Y config\accounts.example.json dist\XiaoXiaoDanShi\config\ >nul
-copy /Y packaging\windows\README.txt dist\XiaoXiaoDanShi\Windows使用说明.txt >nul
+copy /Y README.md dist\XiaoXiaoDanShi\README.md >nul
 
 echo.
 echo 打包完成：dist\XiaoXiaoDanShi\XiaoXiaoDanShi.exe
