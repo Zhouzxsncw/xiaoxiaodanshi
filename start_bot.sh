@@ -1,4 +1,0 @@
-#!/usr/bin/env bash
-set -Eeuo pipefail
-systemctl --user start xiaodanshi-bot.service
-systemctl --user --no-pager --full status xiaodanshi-bot.service

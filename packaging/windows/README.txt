@@ -20,7 +20,7 @@
 3. 输出 dist\XiaoXiaoDanShi\XiaoXiaoDanShi.exe；
 4. 把 config\automation.json、config\accounts.example.json 和本说明复制到输出目录。
 
-注意：当前仓库的 CI/开发环境是 Ubuntu，无法交叉编译出 Windows exe；exe 必须在 Windows 上执行上述脚本生成。
+注意：本仓库的构建环境为 Linux，无法交叉编译出 Windows exe；exe 必须在 Windows 上执行上述脚本生成。
 
 首次运行
 --------
