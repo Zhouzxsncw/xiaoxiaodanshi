@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+.launcher.lock
+config/accounts.json
+config/account.json
+state/
+logs/
+legacy-windows/
+agent/runtime_dump/
+screenshots/
+agent/

@@ -1,0 +1,94 @@
+{
+  "_note": "自动挂机配置。改完重启脚本生效。灵兽相关在真实账号下再填。",
+  "base_url": "https://og2.ycorb.com",
+  "browser": {
+    "channel": "chrome",
+    "headless": true,
+    "profile_dir": "state/pw-profile",
+    "viewport": {
+      "width": 1280,
+      "height": 900
+    }
+  },
+  "max_sleep_seconds": 21600,
+  "status_poll": {
+    "enabled": true,
+    "interval_seconds": 600,
+    "advice_interval_seconds": 600
+  },
+  "maintenance": {
+    "safe_cleanup_days": 7,
+    "profile_cache_days": 7,
+    "keep_logs_days": 7,
+    "keep_screenshots_days": 30,
+    "keep_dumps_days": 14
+  },
+  "captcha": {
+    "ocr_enabled": true,
+    "max_ocr_attempts": 2,
+    "manual_timeout_seconds": 600,
+    "file_timeout_seconds": 300
+  },
+  "signin": {
+    "enabled": true
+  },
+  "gather": {
+    "enabled": true,
+    "cap_hours": 6,
+    "restart_margin_minutes": 2,
+    "map": "latest_unlocked"
+  },
+  "alchemy": {
+    "enabled": true,
+    "cycle_minutes": 30,
+    "idle_recheck_hours": 6,
+    "use_batch": true,
+    "count": 1,
+    "recipe_priority": [
+      "洗髓丹",
+      "清霄凝露丹",
+      "青苌滋元丹",
+      "聚财纳宝丹",
+      "凝元丹",
+      "聚气丹",
+      "固元丹",
+      "清蕴丹",
+      "淬骨丹",
+      "强筋丹",
+      "活血丹"
+    ]
+  },
+  "farm": {
+    "enabled": true,
+    "plant_all_empty": true,
+    "max_plots": 30,
+    "seed_name": null,
+    "recipe_name": "auto",
+    "main_share": 0.7,
+    "beast_min_plots": 1,
+    "beast_stock_skip": 50,
+    "batch_mode": true,
+    "batch_wait_max_hours": 7,
+    "beast_shares": {
+      "青苌滋元丹": 0.4,
+      "聚财纳宝丹": 0.4,
+      "清霄凝露丹": 0.2
+    }
+  },
+  "beast": {
+    "enabled": true,
+    "cap_hours": 6,
+    "beast_name": "云苌鹿",
+    "feed_pill": "青苌滋元丹",
+    "feed_wen": 0,
+    "feed_qty": 1,
+    "feed_before_hours": 8
+  },
+  "companion": {
+    "enabled": true,
+    "cap_hours": 6,
+    "restart_margin_minutes": 2,
+    "retry_minutes": 10,
+    "idle_recheck_hours": 6
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "_note": "复制为 config/accounts.json 后填写真实账号；accounts.json 已被 .gitignore 排除，不要提交。",
+  "accounts": [
+    {
+      "name": "example",
+      "account": "your_account",
+      "password": "your_password",
+      "enabled": true,
+      "overrides": {}
+    }
+  ]
+}

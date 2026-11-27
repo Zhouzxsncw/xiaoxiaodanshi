@@ -1,0 +1,4 @@
+playwright==1.65.2
+ddddocr==1.6.1
+Pillow==12.3.0
+pystray==0.19.5

@@ -1,0 +1,127 @@
+小小丹师：Ubuntu 22.04 + Google Chrome 迁移包
+===========================================
+
+一、迁移包内容
+--------------
+bot/、bot.py、launcher.py：完整挂机、面板、登录、OCR、手动游戏和 GUI 源码。
+config/：原 automation.json、accounts.json、account.json；六账号凭据和灵兽覆盖均原样保留。
+state/：六账号调度状态、Cookie、live、advice 和维护状态。
+agent/、screenshots/、logs/：页面探测、二次开发资料、参考截图和历史日志。
+legacy-windows/state/：迁移时原 state 的完整复制快照，包括六账号 Edge profiles 和历史诊断文件。
+legacy-windows/launchers/：原 Windows BAT/VBS/打包脚本，仅归档，不能在 Ubuntu 执行。
+
+运行时不使用 legacy-windows。复制期间原 Windows 挂机仍在运行，因此正在写入的 Edge 数据库只视为时间点归档，
+不保证可作为一致性灾难恢复备份。Windows Edge profile 的加密密钥依赖原系统，不能直接作为 Ubuntu Chrome 登录态。
+运行目录 state/pw-profile-<账号> 会由 Google Chrome 新建。首次启动每账号时，程序会尝试把对应 cookies-<账号>.json
+一次性导入新 profile；Cookie 失效时自动进入原登录流程：最多两次 OCR，之后转人工验证码。
+原项目目录不会被本迁移包修改。不要把含账号密码、Cookie 或 profile 的目录上传到公共仓库。
+
+二、复制与安装
+------------
+把整个 migration 文件夹复制到 Ubuntu 22.04 x86_64，例如 /home/你的用户名/migration。
+进入该目录后执行：
+
+  chmod +x *.sh
+  ./setup_ubuntu.sh
+
+脚本会安装 Python venv、Tk、中文字体、OCR 所需系统库和 Google Chrome 稳定版，并创建项目内 .venv。
+不会使用 Windows 的 .venv310、dist、exe 或 Edge，也不需要执行 playwright install。
+脚本只安装依赖，不启动挂机、不安装后台服务、不启用自启、不修改系统时区。
+
+三、首次登录（不要先运行 run --once）
+------------------------------------
+1. 安装用户级后台服务并只启动面板：
+
+  ./install_services.sh
+  ./start_dashboard.sh
+
+2. 在 Ubuntu 桌面终端逐账号登录。对 config/accounts.json 里的每个账号执行一次（会打开独立 Chrome；
+   确认后按回车关闭该账号窗口）：
+
+  ./dev.sh bot.py login --account <账号名>
+
+login 现在会在成功后立即保存 Cookie。若需要人工验证码，先保持 login 命令运行，在本机 Chrome 打开
+http://127.0.0.1:8765，通过面板输入 4 位数字。也可另开终端使用 cookies --account <账号名> 重新采集。
+
+3. 做不访问游戏的本地验证：
+
+  ./dev.sh scripts/check_migration.py --runtime
+  ./dev.sh -m unittest discover -s tests -v
+  ./dev.sh bot.py state
+
+state 只打印本地状态。不要把 run --once 当测试：它会强制执行签到、采药、炼丹、灵田、灵兽和道侣任务。
+sync 也会真实结算采药并切换地图，首次验收不要使用。
+
+四、启动、停止与面板
+------------------
+启动面板和六账号挂机：
+
+  ./start_all.sh
+
+仅启动挂机或面板：
+
+  ./start_bot.sh
+  ./start_dashboard.sh
+
+停止与状态：
+
+  ./stop_all.sh
+  ./status.sh
+  journalctl --user -u xiaodanshi-bot -n 100 --no-pager
+  journalctl --user -u xiaodanshi-web -n 100 --no-pager
+
+道侣默认只维护已有道侣的静修：静修结束后自动重开，不自动花 5000 灵石寻找，也不自动赠丹；
+如需调整见 config/automation.json 的 companion 段。
+
+面板：http://127.0.0.1:8765，只监听本机。页面约 10 秒刷新本地展示；live/advice 仍每 600 秒通过 Cookie
+HTTP 同步，“立即刷新”仍立即执行两项同步。手动游戏仍会锁定对应账号，关闭窗口后恢复自动巡检。
+“按建议出售”仍要求面板二次确认，不自动买卖，不自动突破或服丹。
+
+默认不启用登录自启。如确认需要 Ubuntu 用户登录后自动启动：
+
+  ./install_services.sh --enable
+
+该命令只 enable，不启动服务。若要求未登录也运行，需要管理员额外配置 linger；本迁移包不擅自配置。
+
+五、时区与人工操作
+----------------
+systemd 服务和 dev.sh 固定使用 Asia/Shanghai，保留每日签到和次日 00:05 排程。若直接调用 .venv/bin/python，
+请先 export TZ=Asia/Shanghai。建议同时核对 Ubuntu 时间同步和系统时区，但脚本不会自动修改。
+
+手动游戏（需要 Ubuntu 图形桌面）：
+
+  ./dev.sh bot.py open --account <账号名>
+
+OCR 失败两次后仍由人工处理验证码；不要提高自动尝试次数绕过人工接管规则。
+
+六、二次开发
+----------
+所有开发命令通过 ./dev.sh 执行，以使用项目隔离环境和正确时区。例如：
+
+  ./dev.sh bot.py discover /pet --account <账号名>
+  ./dev.sh bot.py cookies --account <账号名>
+  ./dev.sh bot.py cleanup
+  ./dev.sh -m unittest discover -s tests -v
+
+主要入口：
+  bot/runner.py：到期调度、账号隔离、主丹方/地图同步、手动锁。
+  bot/actions.py：签到、采药、炼丹、灵田、灵兽和页面解析。
+  bot/browser.py：Chrome 持久 profile、Cookie 一次性导入、登录和验证码。
+  bot/companion.py：道侣静修维护（结束后自动重开；不自动寻找、不自动赠丹）。
+  bot/advice.py、bot/live.py：10 分钟建议与实时状态同步。
+  bot/web.py：本地面板和 API。
+  config/accounts.json：新增账号及各账号 overrides，不需要修改调度源码。
+  agent/：本机页面探测资料（含账号信息，不随仓库发布）。
+
+修改后运行 unittest 和 check_migration.py；涉及真实页面的改动先使用 discover/单账号验证。
+不要并发运行同一账号的多个 Chrome profile。不要同时启动 GUI 启动器与 systemd 服务，以免重复占用 8765 端口或 profile。
+GUI 仍可通过 ./dev.sh launcher.py 使用，但服务器部署推荐只用 systemd + 本地面板。
+
+七、维护与清理
+------------
+原每周安全清理、Chrome profile 缓存清理、日志轮转策略均保留。
+机器人运行时清理 profile 会被拒绝；深度清理前先 ./stop_all.sh：
+
+  ./dev.sh bot.py cleanup --profiles
+
+legacy-windows 只是敏感归档，确认 Ubuntu 六账号运行稳定后可由用户自行决定是否另行加密保存或删除。
