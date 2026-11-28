@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from bot.actions import _plan_feed
 from bot.browser import GameBrowser
 from bot.util import DEFAULT_AUTOMATION, parse_bag_html
 
@@ -73,6 +74,20 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(len(browser.context.calls), 1)
             self.assertNotIn("expires", browser.context.calls[0][0])
             self.assertTrue((profile / ".http-cookies-imported").exists())
+
+    def test_beast_feed_plan_counts_plain_1_and_2_wen(self):
+        opts = [
+            {"wen": "0", "qi": 100, "held": 2},
+            {"wen": "1", "qi": 120, "held": 1},
+            {"wen": "2", "qi": 150, "held": 1},
+            {"wen": "3", "qi": 500, "held": 9},
+        ]
+        plan, total = _plan_feed(opts, 400)
+        self.assertEqual(total, 470)
+        self.assertEqual(plan, [("0", 2), ("1", 1), ("2", 1)])
+        plan2, total2 = _plan_feed(opts + opts, 400)
+        self.assertEqual(total2, 470)
+        self.assertEqual(plan2, [("0", 2), ("1", 1), ("2", 1)])
 
     def test_new_bag_tabs_are_parsed_from_full_dom(self):
         html = (
