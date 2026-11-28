@@ -5,6 +5,7 @@ from .util import fmt_epoch, log, now_epoch, now_str, parse_cn_minutes
 START_PATTERNS = (
     r"开始静修", r"开始修炼", r"继续静修", r"开始闭关", r"^静修$", r"^(?!结束).*静修.*$",
 )
+END_PATTERNS = (r"结束静修", r"结束修炼", r"领取静修", r"结算静修", r"领取奖励")
 
 
 def _elapsed_cap(text):
@@ -14,8 +15,8 @@ def _elapsed_cap(text):
     return parse_cn_minutes(m.group(1)), parse_cn_minutes(m.group(2))
 
 
-def _start_cultivation(card):
-    for pattern in START_PATTERNS:
+def _click_button(card, patterns):
+    for pattern in patterns:
         btn = card.get_by_role("button", name=re.compile(pattern))
         for i in range(btn.count()):
             el = btn.nth(i)
@@ -26,6 +27,14 @@ def _start_cultivation(card):
             except Exception:
                 continue
     return False
+
+
+def _start_cultivation(card):
+    return _click_button(card, START_PATTERNS)
+
+
+def _end_cultivation(card):
+    return _click_button(card, END_PATTERNS)
 
 
 def do_companion(b, cfg, state):
@@ -67,15 +76,35 @@ def do_companion(b, cfg, state):
             if elapsed is None:
                 due = now_epoch() + retry * 60
                 results.append(f"{name} 静修中（未解析进度）")
-            else:
-                remain = max(0, cap - elapsed)
+                dues.append(due)
+                continue
+            remain = max(0, cap - elapsed)
+            if remain > 0:
                 due = now_epoch() + max(60, (remain - margin) * 60)
                 results.append(f"{name} 静修中，剩余 {remain} 分钟")
-            dues.append(due)
-            continue
+                dues.append(due)
+                continue
+            # 到达 6 小时上限后游戏仍显示“静修中”，必须先结束静修结算
+            if not _end_cultivation(card):
+                due = now_epoch() + retry * 60
+                results.append(f"{name} 已达上限但未找到结束静修按钮")
+                dues.append(due)
+                continue
+            page.wait_for_timeout(2000)
+            try:
+                text = card.inner_text()
+            except Exception:
+                text = ""
+            if "静修中" in text:
+                due = now_epoch() + retry * 60
+                results.append(f"{name} 已达上限，结束静修未生效")
+                dues.append(due)
+                continue
+            results.append(f"{name} 已达上限，已结束静修")
 
         if "已满级" in text or "满级" in text:
-            results.append(f"{name} 已满级")
+            if not any(r.startswith(f"{name} 已达上限") for r in results):
+                results.append(f"{name} 已满级")
             continue
 
         if _start_cultivation(card):

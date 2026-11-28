@@ -494,11 +494,15 @@ def _pick_recipe(option_texts, recipes, counts, priority):
 
 
 def _uniform_craft_once(b, recipe_name, count):
-    """统一设置开炉：一种丹方按每炉数量开满所有等级满足的空闲丹炉。"""
+    """统一设置开炉。返回 ok / no_recipe / no_furnace / no_material / error。"""
     page = _furnace_view(b)
     if not _click_first(page, r"批量炼丹"):
-        return False
-    page.wait_for_timeout(900)
+        return "error"
+    try:
+        page.wait_for_selector("#uniform-pill-recipe", state="visible", timeout=8000)
+    except Exception:
+        _click_first(page, r"关闭")
+        return "error"
     try:
         tab = page.get_by_role("button", name=re.compile("^统一设置$"))
         if tab.count() and tab.first.is_visible():
@@ -507,9 +511,6 @@ def _uniform_craft_once(b, recipe_name, count):
     except Exception:
         pass
     sel = page.locator("#uniform-pill-recipe")
-    if sel.count() == 0:
-        _click_first(page, r"关闭")
-        return False
     opts = sel.locator("option")
     value = None
     for j in range(opts.count()):
@@ -522,7 +523,7 @@ def _uniform_craft_once(b, recipe_name, count):
             break
     if value is None:
         _click_first(page, r"关闭")
-        return False
+        return "no_recipe"
     try:
         sel.select_option(value=value)
         page.wait_for_timeout(400)
@@ -531,15 +532,29 @@ def _uniform_craft_once(b, recipe_name, count):
             inp.fill(str(count))
             page.wait_for_timeout(300)
         btn = page.locator('button[type="submit"][form="pill-all-form"]').first
+        for _ in range(20):
+            if btn.count() and btn.is_visible() and btn.is_enabled():
+                break
+            page.wait_for_timeout(200)
         if not (btn.count() and btn.is_visible() and btn.is_enabled()):
+            text = ""
+            try:
+                text = btn.inner_text()
+            except Exception:
+                pass
             _click_first(page, r"关闭")
-            return False
+            if "没有可用丹炉" in text:
+                return "no_furnace"
+            if "灵药不足" in text:
+                return "no_material"
+            return "error"
         btn.click()
         page.wait_for_timeout(2500)
-        return True
+        return "ok"
     except Exception as e:
         log.warning("统一炼丹提交失败（%s）：%s", recipe_name, e)
-        return False
+        _click_first(page, r"关闭")
+        return "error"
 
 
 def _batch_craft(b, cfg, state):
@@ -577,7 +592,9 @@ def _batch_craft(b, cfg, state):
 
     picked_all = []
     tried = set()
-    for _ in range(6):
+    attempts = {}
+    transient = False
+    for _ in range(8):
         _furnace_view(b)
         m = re.search(r"空闲丹炉\s*(\d+)", b.body())
         idle = int(m.group(1)) if m else 0
@@ -598,8 +615,18 @@ def _batch_craft(b, cfg, state):
         if not recipe:
             break
 
-        if not _uniform_craft_once(b, recipe, per_furnace):
+        status = _uniform_craft_once(b, recipe, per_furnace)
+        if status in ("no_recipe", "no_furnace", "no_material"):
             tried.add(recipe)
+            if status == "no_furnace":
+                log.info("统一炼丹：%s 材料可用，但没有等级满足的空闲丹炉", recipe)
+            continue
+        if status == "error":
+            attempts[recipe] = attempts.get(recipe, 0) + 1
+            transient = True
+            log.info("统一炼丹：%s 开炉界面异常，重试（%s/2）", recipe, attempts[recipe])
+            if attempts[recipe] >= 2:
+                tried.add(recipe)
             continue
 
         _furnace_view(b)
@@ -607,12 +634,15 @@ def _batch_craft(b, cfg, state):
         idle2 = int(m2.group(1)) if m2 else 0
         started = max(0, idle - idle2)
         if started <= 0:
-            log.info("统一炼丹：%s 没有等级满足或可负担的空闲丹炉", recipe)
-            tried.add(recipe)
+            attempts[recipe] = attempts.get(recipe, 0) + 1
+            transient = True
+            log.info("统一炼丹：%s 点击开炉后空闲炉未减少，重试（%s/2）", recipe, attempts[recipe])
+            if attempts[recipe] >= 2:
+                tried.add(recipe)
             continue
         log.info("统一炼丹：%s 开炉 %s 个", recipe, started)
         picked_all.append(f"{recipe}×{started}" if started > 1 else recipe)
-    return picked_all
+    return picked_all, transient
 
 
 def do_alchemy(b, cfg, state):
@@ -633,12 +663,14 @@ def do_alchemy(b, cfg, state):
     started = False
     has_batch = "批量炼丹" in b.body()
     if cfg.get("use_batch", True) and has_batch:
-        picked = _batch_craft(b, cfg, state)
+        picked, transient = _batch_craft(b, cfg, state)
         if picked:
             started = True
             notes.append("批量开炉：" + "、".join(picked))
+        elif transient:
+            notes.append("炼丹开炉界面异常，稍后重试")
         else:
-            notes.append("材料不足，未开炉")
+            notes.append("材料不足或无等级匹配的空闲丹炉，未开炉")
     elif not has_batch:
         links = page.locator("a[href*='/pill/furnace/']")
         hrefs = []
@@ -682,13 +714,16 @@ def do_alchemy(b, cfg, state):
             due = now2 + 120
         elif started:
             due = now2 + cycle * 60 + 60
+        elif transient:
+            due = now2 + 300
+            notes.append("炼丹操作失败，5 分钟后重试")
         elif not seen:
             due = now2 + 300
             notes.append("丹炉页未识别，5 分钟后重试")
             log.warning("炼丹：丹炉页状态未识别，5 分钟后重试（页数 %s）", pages)
         else:
             due = now2 + idle_h * 3600
-            notes.append("无材料可炼：等待灵田收获/采药结算/灵兽结算后再试")
+            notes.append("无材料可炼或无等级匹配的空闲丹炉：等待灵田收获/采药结算/灵兽结算后再试")
     except Exception:
         due = now2 + cycle * 60
     _set_due(state, "alchemy", due)
