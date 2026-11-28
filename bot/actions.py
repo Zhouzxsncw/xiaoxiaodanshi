@@ -1553,7 +1553,10 @@ def _feed_via_visible(page, beast_name, pill, wen):
             w = f.locator("input[name=wen]").get_attribute("value")
         except Exception:
             pass
-        if wen is not None and str(wen) != str(w):
+        if wen is None:
+            if str(w) not in FEED_WENS:
+                continue
+        elif str(wen) != str(w):
             continue
         btn = _first_enabled(f.get_by_role("button", name=re.compile("喂食")))
         if btn:
@@ -1696,8 +1699,54 @@ def _submit_feed(page, beast_name, pill, wen, amount):
     )
 
 
-def _feed_for_upgrade_or_buff(page, beast_name, pill, wen):
-    """喂食时若丹药总灵气足够升级，则连续喂到升级；否则只喂 1 颗续加持。"""
+FEED_WENS = ("0", "1", "2")
+
+
+def _wen_label(wen):
+    return {"0": "普通", "1": "1纹", "2": "2纹"}.get(str(wen), f"{wen}纹")
+
+
+def _usable_feed_opts(opts):
+    # 点击“我的灵兽”标签后 DOM 可能出现重复弹窗，按丹纹去重，避免重复计算与重复喂食
+    by_wen = {}
+    for o in opts or []:
+        wen = str(o.get("wen"))
+        qi = int(o.get("qi") or 0)
+        held = int(o.get("held") or 0)
+        if wen not in FEED_WENS or qi <= 0 or held <= 0:
+            continue
+        prev = by_wen.get(wen)
+        if prev is None or held > int(prev.get("held") or 0):
+            by_wen[wen] = {"wen": wen, "qi": qi, "held": held}
+    return sorted(by_wen.values(), key=lambda o: (int(o["qi"]), int(o["wen"])))
+
+
+def _plan_feed(opts, need):
+    """按普通→1纹→2纹、灵气从低到高排出升级所需喂食数量。"""
+    usable = _usable_feed_opts(opts)
+    total = sum(int(o.get("qi") or 0) * int(o.get("held") or 0) for o in usable)
+    plan = []
+    remaining = max(0, int(need or 0))
+    for o in usable:
+        if remaining <= 0:
+            break
+        qi = int(o.get("qi") or 0)
+        held = int(o.get("held") or 0)
+        if qi <= 0 or held <= 0:
+            continue
+        n = min(held, math.ceil(remaining / qi))
+        if n > 0:
+            plan.append((str(o.get("wen")), n))
+            remaining -= n * qi
+    return plan, total
+
+
+def _feed_visible_any(page, beast_name, pill):
+    return _feed_via_visible(page, beast_name, pill, None)
+
+
+def _feed_for_upgrade_or_buff(page, beast_name, pill, wen=None):
+    """普通/1纹/2纹计入灵气；够升级则按低阶优先喂到升级，否则喂 1 颗续加持。"""
     card = _beast_card(page, beast_name)
     if not card:
         return False
@@ -1707,35 +1756,44 @@ def _feed_for_upgrade_or_buff(page, beast_name, pill, wen):
         text = ""
     level, cur, mx = _beast_exp(text)
     opts = _feed_options(page, beast_name, pill)
-    plain = [o for o in opts if str(o.get("wen")) == "0"]
-    total = sum(int(o.get("qi") or 0) * int(o.get("held") or 0) for o in plain)
     need = max(0, (mx or 0) - (cur or 0))
-    log.info("灵兽：%s Lv%s 灵气 %s/%s；无纹丹药总灵气 %s；升级需 %s",
+    plan, total = _plan_feed(opts, need)
+    log.info("灵兽：%s Lv%s 灵气 %s/%s；普通/1纹/2纹总灵气 %s；升级需 %s",
              beast_name, level, cur, mx, total, need)
-    if need > 0 and level and plain and total >= need:
-        qi = int(plain[0].get("qi") or 0)
-        held = int(plain[0].get("held") or 0)
-        if qi > 0 and held > 0:
-            n = min(held, math.ceil(need / qi))
-            if n > 0 and _submit_feed(page, beast_name, pill, "0", n):
-                try:
-                    page.wait_for_load_state("domcontentloaded", timeout=15000)
-                except Exception:
-                    pass
-                page.wait_for_timeout(1500)
-                card = _beast_card(page, beast_name)
-                t = card.inner_text() if card else ""
-                nl, nc, nm = _beast_exp(t)
-                log.info("灵兽：喂食 %s无纹×%s（+%s 灵气）→ Lv%s %s/%s",
-                         pill, n, n * qi, nl, nc, nm)
-                if nl and nl > level:
-                    log.info("灵兽：升级成功 Lv%s → Lv%s", level, nl)
+
+    if need > 0 and plan and total >= need:
+        fed = False
+        for feed_wen, n in plan:
+            if not _submit_feed(page, beast_name, pill, feed_wen, n):
+                continue
+            fed = True
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+            page.wait_for_timeout(1500)
+            card = _beast_card(page, beast_name)
+            t = card.inner_text() if card else ""
+            nl, nc, nm = _beast_exp(t)
+            log.info("灵兽：喂食 %s%s×%s → Lv%s %s/%s", pill, _wen_label(feed_wen), n, nl, nc, nm)
+            if nl and level and nl > level:
+                log.info("灵兽：升级成功 Lv%s → Lv%s", level, nl)
                 return True
-        return False
+            level = nl or level
+            cur = nc if nc is not None else cur
+            mx = nm if nm is not None else mx
+        if fed:
+            return True
+
     if need > 0:
-        log.info("灵兽：无纹丹药灵气不足（需 %s，现有 %s），仅喂 1 颗无纹续加持",
-                 need, total)
-    return _feed_via_form(page, beast_name, pill, "0" if plain else wen)
+        log.info("灵兽：普通/1纹/2纹灵气不足（需 %s，现有 %s），仅喂 1 颗续加持", need, total)
+    for o in _usable_feed_opts(opts):
+        feed_wen = str(o.get("wen"))
+        if _feed_via_form(page, beast_name, pill, feed_wen):
+            log.info("灵兽：仅喂 1 颗 %s%s续加持", pill, _wen_label(feed_wen))
+            return True
+    log.warning("灵兽：%s 缺少可用的普通/1纹/2纹 %s", beast_name, pill)
+    return False
 
 
 def _beast_targets(cfg):
@@ -1857,7 +1915,7 @@ def _manage_beast_target(b, page, infos, tgt, cap, state):
         else:
             log.warning("灵兽：%s 喂食提交后加成未恢复（前 %s，后 %s），改用可见弹窗重试",
                         name, before, after)
-            if _feed_via_visible(page, name, pill, wen):
+            if _feed_visible_any(page, name, pill):
                 b.goto("/pet", wait_ms=1500)
                 infos = _cards_info(page)
                 info = next((i for i in infos if i["title"] == name), None)
