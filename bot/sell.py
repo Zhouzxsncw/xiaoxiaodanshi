@@ -6,7 +6,14 @@ from urllib.parse import urljoin
 
 from .advice import build_advice, _parse_stones
 from .live import _fetch, _load_cookies, _text
-from .util import STATE_DIR, load_accounts, log, parse_bag_html, save_json
+from .util import (
+    STATE_DIR,
+    load_accounts,
+    log,
+    parse_bag_html,
+    parse_pill_forms_html,
+    save_json,
+)
 
 FORM_RE = re.compile(
     r'<h2[^>]*>([^<]+)</h2>(?:(?!<h2)[\s\S])*?'
@@ -31,9 +38,27 @@ def _parse_forms(html):
     return forms
 
 
-def _post_form(base, action, csrf, amount, cookies):
+SELL_TABS = {"200": "herb", "201": "seed", "400": "petHerb", "401": "petSeed"}
+
+
+def _sell_tab(action):
+    m = re.search(r"/market/item/(\d+)/", action or "")
+    if m:
+        return SELL_TABS.get(m.group(1), "")
+    if "/market/pill/" in (action or ""):
+        return "pill"
+    return ""
+
+
+def _post_form(base, action, csrf, amount, cookies, wen=None):
     url = urljoin(base + "/", action)
-    data = urllib.parse.urlencode({"_csrf": csrf, "amount": str(amount)}).encode()
+    payload = {"_csrf": csrf, "amount": str(amount)}
+    tab = _sell_tab(action)
+    if tab:
+        payload["sell_tab"] = tab
+    if wen is not None:
+        payload["wen"] = str(wen)
+    data = urllib.parse.urlencode(payload).encode()
     req = urllib.request.Request(url, data=data, headers={
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -71,10 +96,15 @@ def execute_sales(account_name, sell_list, protected=None):
         try:
             _, html = _fetch(base + "/market?tab=sell", cookies)
             forms = _parse_forms(html)
+            pill_forms = parse_pill_forms_html(html)
         except Exception as e:
             sold.append({"name": name, "qty": 0, "ok": False, "error": f"读取出售页失败：{e}"})
             continue
-        f = forms.get(name)
+        wen = it.get("wen")
+        pill_name = it.get("pill_name")
+        f = pill_forms.get((pill_name, str(wen))) if pill_name and wen is not None else None
+        if f is None:
+            f = forms.get(name)
         if not f:
             sold.append({"name": name, "qty": 0, "ok": False, "error": "未找到出售表单"})
             continue
@@ -83,7 +113,7 @@ def execute_sales(account_name, sell_list, protected=None):
             sold.append({"name": name, "qty": 0, "ok": False, "error": "当前无可出售数量"})
             continue
         try:
-            final, resp_html = _post_form(base, f["action"], f["csrf"], qty, cookies)
+            final, resp_html = _post_form(base, f["action"], f["csrf"], qty, cookies, wen=wen)
             err = re.search(r"(数量不足|灵石不足|出售失败|操作失败|验证失败|无权)", _text(resp_html))
             if err:
                 sold.append({"name": name, "qty": qty, "ok": False, "error": err.group(1)})

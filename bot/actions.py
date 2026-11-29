@@ -1054,8 +1054,13 @@ def _farm_plant_rounds(b, cfg, state, limit):
         if empty <= 0:
             break
         if prev_empty is not None and empty >= prev_empty:
-            log.warning("灵田：批量种植后空田未减少（%s），转逐块兜底", empty)
-            break
+            # 页面可能尚未刷新，等一次再读；仍不减少才转逐块兜底
+            b.page.wait_for_timeout(1500)
+            st = _plot_state(b)
+            empty = st["empty"]
+            if empty >= prev_empty:
+                log.warning("灵田：批量种植后空田未减少（%s），转逐块兜底", empty)
+                break
         prev_empty = empty
         plan, fallbacks = _farm_plan(b, cfg, state, empty, st["in_flight"])
         if not plan and not fallbacks:
@@ -1122,8 +1127,34 @@ def _plant_pages(b, plan, fallbacks, empty, limit):
     return planted
 
 
+BEAST_PRIORITY = (
+    ("qing", "青苌滋元丹"),
+    ("jucai", "聚财纳宝丹"),
+    ("xiao", "清霄凝露丹"),
+)
+
+
+def _gather_herb_names(state):
+    area = (state.get("last_gather_start") or {}).get("area")
+    stats = (state.get("gather_stats") or {}).get(area) or []
+    names = set()
+    for s in stats:
+        names.update((s.get("drops") or {}).keys())
+    return names
+
+
+def _priority_slots(n, keys):
+    seq = []
+    while len(seq) < n:
+        for k in keys:
+            if len(seq) >= n:
+                break
+            seq.append(k)
+    return seq
+
+
 def _farm_plan(b, cfg, state, empty, in_flight):
-    """主方占大部分；两款灵兽丹都种但占小部分，云苌鹿丹药材占灵兽部分约 2/3。"""
+    """主方按可炼丹数最大化，灵兽保留保底；主方优先选择可获得的高阶丹方。"""
     forced = (cfg.get("seed_name") or "").strip()
     if forced:
         seed = forced if forced.endswith("[种子]") else forced + "[种子]"
@@ -1138,6 +1169,7 @@ def _farm_plan(b, cfg, state, empty, in_flight):
     if not recipes:
         return [], []
 
+    gather_names = _gather_herb_names(state)
     rec_override = (cfg.get("recipe_name") or "").strip()
     main = None
     if rec_override and rec_override.lower() != "auto":
@@ -1145,134 +1177,155 @@ def _farm_plan(b, cfg, state, empty, in_flight):
         if cand in recipes:
             main = cand
     if not main:
-        for name in recipes:
-            if name not in BEAST_RECIPES:
+        first = None
+        for name, info in recipes.items():
+            if name in BEAST_RECIPES:
+                continue
+            if first is None:
+                first = name
+            mats = info.get("materials") or []
+            if mats and all(
+                normal_seeds.get(f"{m}[种子]", 0) > 0 or m in gather_names
+                for m in mats
+            ):
                 main = name
                 break
+        if not main:
+            main = first
+            if main:
+                log.warning("灵田：没有完全可获得的丹方，回退使用 %s", main)
+    if not main:
+        return [], []
     prev = state.get("main_recipe_prev")
-    if main:
-        old = state.get("main_recipe")
-        if main != old:
-            log.info("主丹方检测：%s → %s", old or "-", main)
-            if old:
-                state["main_recipe_prev"] = old
-            state["main_recipe"] = main
-            prev = state.get("main_recipe_prev")
+    old = state.get("main_recipe")
+    if main != old:
+        log.info("主丹方检测：%s → %s", old or "-", main)
+        if old:
+            state["main_recipe_prev"] = old
+        state["main_recipe"] = main
+        prev = state.get("main_recipe_prev")
 
     main_mats = (recipes.get(main) or {}).get("materials") or []
-    qing_mats = (recipes.get("青苌滋元丹") or {}).get("materials") or []
-    jucai_mats = (recipes.get("聚财纳宝丹") or {}).get("materials") or []
-    xiao_mats = (recipes.get("清霄凝露丹") or {}).get("materials") or []
-    try:
-        main_share = float(cfg.get("main_share", 0.7))
-    except Exception:
-        main_share = 0.7
-    main_share = min(1.0, max(0.0, main_share))
-    shares = cfg.get("beast_shares")
-    if not isinstance(shares, dict) or not shares:
-        try:
-            qr = float(cfg.get("qing_share_of_beast", 2 / 3))
-        except Exception:
-            qr = 2 / 3
-        shares = {"青苌滋元丹": qr, "清霄凝露丹": 1 - qr}
-
     total = empty + sum(int(v or 0) for v in (in_flight or {}).values())
     if total <= 0:
         return [], []
-    main_target = max(0, min(total, int(round(total * main_share))))
-    beast_target = max(0, total - main_target)
-
-    beasts = (
-        ("qing", qing_mats, "青苌滋元丹"),
-        ("jucai", jucai_mats, "聚财纳宝丹"),
-        ("xiao", xiao_mats, "清霄凝露丹"),
-    )
-    cands = []
-    for c, mats, rname in beasts:
-        try:
-            w = float(shares.get(rname, 0) or 0)
-        except Exception:
-            w = 0
-        if mats and w > 0:
-            cands.append((c, w))
-    btargets = {"qing": 0, "jucai": 0, "xiao": 0}
-    if cands:
-        tw = sum(w for _, w in cands) or 1
-        raw = {c: beast_target * w / tw for c, w in cands}
-        base = {c: int(raw[c]) for c, _ in cands}
-        rem = beast_target - sum(base.values())
-        for c, _ in cands:
-            if rem <= 0:
-                break
-            base[c] += 1
-            rem -= 1
-        for c, v in base.items():
-            btargets[c] = v
-    targets = {"main": main_target, **btargets}
 
     cat_of = {}
     for m in main_mats:
         cat_of.setdefault(m, "main")
-    for m in qing_mats:
-        cat_of.setdefault(m, "qing")
-    for m in jucai_mats:
-        cat_of.setdefault(m, "jucai")
-    for m in xiao_mats:
-        cat_of.setdefault(m, "xiao")
+    beast_mats = {}
+    for key, rname in BEAST_PRIORITY:
+        mats = (recipes.get(rname) or {}).get("materials") or []
+        beast_mats[key] = mats
+        for m in mats:
+            cat_of.setdefault(m, key)
     current = {"main": 0, "qing": 0, "jucai": 0, "xiao": 0}
     for crop, n in (in_flight or {}).items():
         cat = cat_of.get(crop)
         if cat:
             current[cat] += int(n or 0)
 
-    deficits = {c: max(0, targets[c] - current[c]) for c in targets}
-    s = sum(deficits.values())
-    cats = ("main", "qing", "jucai", "xiao")
-    if s <= 0:
-        alloc = {"main": empty, "qing": 0, "jucai": 0, "xiao": 0}
-    elif s <= empty:
-        alloc = dict(deficits)
-        alloc["main"] += empty - s
-    else:
-        alloc = {c: int(deficits[c] * empty / s) for c in cats}
-        rem = empty - sum(alloc.values())
-        if rem > 0:
-            frac = sorted(((deficits[c] * empty / s) - alloc[c], c) for c in cats)
-            for _, c in frac[-rem:]:
-                alloc[c] += 1
+    skip_stock = int(cfg.get("beast_stock_skip", 50) or 0)
+    available = []
+    for key, rname in BEAST_PRIORITY:
+        mats = beast_mats[key]
+        if not mats:
+            continue
+        if not any(beast_seeds.get(f"{m}[种子]", 0) > 0 for m in mats):
+            log.info("灵田：灵兽 %s 无种子，跳过", rname)
+            continue
+        stock = min(int(beast_herbs.get(m, 0) or 0) + int((in_flight or {}).get(m, 0) or 0)
+                    for m in mats)
+        if skip_stock and stock >= skip_stock:
+            log.info("灵田：灵兽 %s 药材库存 %s ≥ %s，本轮跳过", rname, stock, skip_stock)
+            continue
+        available.append((key, rname, mats))
+
+    beast_min = max(0, min(total, int(cfg.get("beast_min_plots", 4) or 0)))
+    seq = _priority_slots(beast_min, [k for k, _, _ in available])
+    beast_target = {"qing": 0, "jucai": 0, "xiao": 0}
+    for key in seq:
+        beast_target[key] += 1
+    new_beast = {k: max(0, beast_target[k] - current[k]) for k in beast_target}
+    if sum(new_beast.values()) > empty:
+        # 空田不足时按优先级削减灵兽新增
+        left = empty
+        for key, _, _ in available:
+            want = new_beast[key]
+            new_beast[key] = min(want, left)
+            left -= new_beast[key]
+        for key in beast_target:
+            if key not in [k for k, _, _ in available]:
+                new_beast[key] = 0
+    main_slots = max(0, empty - sum(new_beast.values()))
 
     exp_main = _expected_gather(state, main_mats) if main_mats else {}
-    exp_jucai = _expected_gather(state, jucai_mats) if jucai_mats else {}
-    cat_info = {
-        "main": {"mats": main_mats, "seeds": normal_seeds, "herbs": normal, "exp": exp_main},
-        "qing": {"mats": qing_mats, "seeds": beast_seeds, "herbs": beast_herbs, "exp": {}},
-        "jucai": {"mats": jucai_mats, "seeds": beast_seeds, "herbs": beast_herbs, "exp": exp_jucai},
-        "xiao": {"mats": xiao_mats, "seeds": beast_seeds, "herbs": beast_herbs, "exp": {}},
+    projected_main = {
+        m: int(normal.get(m, 0) or 0)
+        + int((in_flight or {}).get(m, 0) or 0)
+        + int(exp_main.get(m, 0) or 0)
+        for m in main_mats
     }
-    projected = {}
-    for c, info in cat_info.items():
-        for m in info["mats"]:
-            projected[(c, m)] = (int(info["herbs"].get(m, 0) or 0)
-                                 + int((in_flight or {}).get(m, 0) or 0)
-                                 + int(info["exp"].get(m, 0) or 0))
+    seed_main = {m: int(normal_seeds.get(f"{m}[种子]", 0) or 0) for m in main_mats}
+
+    def main_need(target):
+        total_need = 0
+        for m in main_mats:
+            n = max(0, int(target) - projected_main[m])
+            if n > seed_main[m]:
+                return 10 ** 9
+            total_need += n
+        return total_need
+
+    main_target = 0
+    if main_mats:
+        lo = min(projected_main.values())
+        hi = max(projected_main[m] + seed_main[m] for m in main_mats)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if main_need(mid) <= main_slots:
+                lo = mid
+            else:
+                hi = mid - 1
+        main_target = lo
+
     plan = []
     counts = {}
-    for c in cats:
-        info = cat_info[c]
-        slots = alloc.get(c, 0)
-        if not info["mats"]:
-            continue
+    if main_mats:
+        order = sorted(main_mats, key=lambda m: (projected_main[m], m != main_mats[-1]))
+        for m in order:
+            n = min(seed_main[m], max(0, main_target - projected_main[m]))
+            if n <= 0:
+                continue
+            seed = f"{m}[种子]"
+            for _ in range(n):
+                plan.append(seed)
+            counts[seed] = counts.get(seed, 0) + n
+            normal_seeds[seed] = normal_seeds.get(seed, 0) - n
+            projected_main[m] += n
+
+    # 灵兽保底种植
+    exp_jucai = _expected_gather(state, beast_mats.get("jucai") or []) if beast_mats.get("jucai") else {}
+    beast_projected = {}
+    for key, mats in beast_mats.items():
+        for m in mats:
+            beast_projected[(key, m)] = (
+                int(beast_herbs.get(m, 0) or 0)
+                + int((in_flight or {}).get(m, 0) or 0)
+                + int((exp_jucai if key == "jucai" else {}).get(m, 0) or 0)
+            )
+    for key, rname, mats in available:
+        slots = int(new_beast.get(key, 0) or 0)
         while slots > 0:
-            cands = [m for m in info["mats"]
-                     if int(info["seeds"].get(f"{m}[种子]", 0) or 0) > 0]
+            cands = [m for m in mats if int(beast_seeds.get(f"{m}[种子]", 0) or 0) > 0]
             if not cands:
                 break
-            m = min(cands, key=lambda x: (projected[(c, x)], x != info["mats"][-1]))
+            m = min(cands, key=lambda x: (beast_projected[(key, x)], x != mats[-1]))
             seed = f"{m}[种子]"
             plan.append(seed)
             counts[seed] = counts.get(seed, 0) + 1
-            info["seeds"][seed] -= 1
-            projected[(c, m)] += 1
+            beast_seeds[seed] = beast_seeds.get(seed, 0) - 1
+            beast_projected[(key, m)] += 1
             slots -= 1
 
     fallbacks = []
@@ -1295,12 +1348,12 @@ def _farm_plan(b, cfg, state, empty, in_flight):
         if c > 0:
             add_fb(s)
 
-    log.info("灵田计划：主方=%s 容量=%s 在田=%s 目标=%s 空田=%s；播种=%s；"
-             "灵兽=青苌%s/聚财%s/清霄%s",
-             main, total, current, targets, empty, counts,
-             alloc.get("qing", 0), alloc.get("jucai", 0), alloc.get("xiao", 0))
+    log.info("灵田计划：主方=%s 容量=%s 在田=%s 空田=%s；主方目标=%s 播种=%s；"
+             "灵兽保底 青苌%s/聚财%s/清霄%s（跳过库存充足项）",
+             main, total, current, empty, main_target, counts,
+             beast_target.get("qing", 0), beast_target.get("jucai", 0), beast_target.get("xiao", 0))
     if len(plan) < empty:
-        log.info("灵田：配额内种子不足，计划 %s/%s 格；剩余由回退种子补位", len(plan), empty)
+        log.info("灵田：计划 %s/%s 格；剩余由回退种子补位", len(plan), empty)
     return plan, fallbacks
 
 
@@ -1315,20 +1368,8 @@ def _maturity_minutes(text):
 
 def do_farm(b, cfg, state):
     batch_mode = bool(cfg.get("batch_mode", True))
-    batch_wait_hours = float(cfg.get("batch_wait_max_hours", 7))
     now = now_epoch()
     st = _plot_state(b)
-
-    if batch_mode and st["growing"] > 0 and st["empty"] == 0:
-        if st["max_mins"] and st["max_mins"] <= batch_wait_hours * 60:
-            due = now + (st["max_mins"] + 1) * 60
-            _set_due(state, "farm", due)
-            msg = (f"统一批处理：等待最后 {st['growing']} 块成熟（约 {st['max_mins']} 分钟，"
-                   f"{fmt_epoch(due)}）后批量收获/播种；当前成熟 {st['mature']}")
-            log.info("灵田：%s", msg)
-            return msg
-        log.info("灵田：最晚成熟 %s 分钟超过等待上限 %s 小时，改为立即处理",
-                 st["max_mins"], batch_wait_hours)
 
     empty_before = st["empty"]
     batch_clicks = per_plot = 0
@@ -1366,13 +1407,24 @@ def do_farm(b, cfg, state):
     if st4["mature"]:
         due = now + 120
         log.warning("灵田：仍有 %s 块成熟未收，2 分钟后重试", st4["mature"])
-    elif batch_mode and st4["growing"] and st4["max_mins"]:
-        due = now + (st4["max_mins"] + 1) * 60
-        if st4["empty"] > 0:
+    elif st4["empty"] > 0:
+        # 空田优先补种：有可用种子就短间隔重试，避免等到下一次成熟
+        plan, fallbacks = _farm_plan(b, cfg, state, st4["empty"], st4["in_flight"])
+        if plan or fallbacks:
+            due = now + 300
+            log.warning("灵田：仍有 %s 块空田，5 分钟后重试补种", st4["empty"])
+        else:
+            if st4["growing"] and st4["min_mins"]:
+                due = now + (st4["min_mins"] + 1) * 60
+            else:
+                due = now + 3600
             g = _get_due(state, "gather")
             if g:
                 due = min(due, g + 300)
-        log.info("灵田：统一批处理，下次在最后一块成熟时 %s", fmt_epoch(due))
+            log.warning("灵田：仍有 %s 块空田但没有可用种子，等待收获/采药补充", st4["empty"])
+    elif batch_mode and st4["growing"] and st4["min_mins"]:
+        due = now + (st4["min_mins"] + 1) * 60
+        log.info("灵田：下次在最早一块成熟时 %s", fmt_epoch(due))
     elif st4["min_mins"]:
         due = now + (st4["min_mins"] + 1) * 60
     else:
