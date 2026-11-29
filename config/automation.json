@@ -65,7 +65,7 @@
     "seed_name": null,
     "recipe_name": "auto",
     "main_share": 0.7,
-    "beast_min_plots": 1,
+    "beast_min_plots": 4,
     "beast_stock_skip": 50,
     "batch_mode": true,
     "batch_wait_max_hours": 7,

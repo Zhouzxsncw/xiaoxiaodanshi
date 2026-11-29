@@ -134,6 +134,59 @@ def parse_bag_html(html):
     return sections
 
 
+def parse_pill_bag_html(html):
+    """解析储物里按丹纹拆分的丹药/灵兽丹药。返回 {(name, wen): {...}}。"""
+    out = {}
+    for m in re.finditer(r'<a href="/bag/(101|301)/\d+\?wen=(\d+)"[\s\S]*?</a>', html or ""):
+        block = m.group(0)
+        section = "丹药" if m.group(1) == "101" else "灵兽丹药"
+        wen = m.group(2)
+        nm = re.search(r'class="[^"]*truncate[^"]*"[^>]*>([^<]+)</span>', block)
+        cnt = re.search(r"×(\d+)", block)
+        if nm and cnt:
+            name = nm.group(1).strip()
+            out[(name, wen)] = {
+                "section": section,
+                "name": name,
+                "wen": wen,
+                "held": int(cnt.group(1)),
+            }
+    return out
+
+
+def parse_pill_forms_html(html):
+    """解析新版坊市“按纹出售”丹药表单。返回 {(name, wen): {...}}。"""
+    pat = re.compile(
+        r'<h2[^>]*>([^<]+)</h2>((?:(?!<h2)[\s\S])*?)'
+        r'<form method="post" action="(/market/pill/\d+/sell)"[\s\S]*?'
+        r'name="_csrf" value="([^"]+)"[\s\S]*?'
+        r'name="wen" value="(\d+)"[\s\S]*?'
+        r'name="amount"[^>]*max="(\d+)"'
+    )
+    out = {}
+    for m in pat.finditer(html or ""):
+        name = m.group(1).strip()
+        ctx = m.group(2)
+        action = m.group(3)
+        csrf = m.group(4)
+        wen = m.group(5)
+        max_qty = int(m.group(6))
+        price_m = re.search(r"单价\s*(\d+)\s*灵石", ctx)
+        held_m = re.search(r"持有\s*(\d+)\s*颗", ctx)
+        section = "灵兽丹药" if "灵兽丹药" in ctx else "丹药"
+        out[(name, wen)] = {
+            "section": section,
+            "name": name,
+            "wen": wen,
+            "action": action,
+            "csrf": csrf,
+            "max": max_qty,
+            "price": int(price_m.group(1)) if price_m else 0,
+            "held": int(held_m.group(1)) if held_m else 0,
+        }
+    return out
+
+
 DEFAULT_AUTOMATION = {
     "_note": "自动挂机默认配置。可在面板/配置文件中调整，修改后重启挂机生效。",
     "base_url": "https://og2.ycorb.com",

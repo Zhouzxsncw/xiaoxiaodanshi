@@ -11,8 +11,12 @@ from .util import (
     log,
     now_str,
     parse_bag_html,
+    parse_pill_bag_html,
+    parse_pill_forms_html,
     save_json,
 )
+
+BEAST_PILLS = {"青苌滋元丹", "聚财纳宝丹", "清霄凝露丹"}
 
 MAJOR = {
     "炼体": 1, "炼气": 2, "筑基": 3, "开光": 4, "融合": 5, "心动": 6,
@@ -142,6 +146,8 @@ def build_advice(acct, base_url):
     bag_text = _text(bag_html)
     market_text = _text(market_html)
     bag = parse_bag_html(bag_html)
+    pill_bag = parse_pill_bag_html(bag_html)
+    pill_forms = parse_pill_forms_html(market_html)
     stones = _parse_stones(bag_text)
     prices = _parse_prices(market_text)
     recipes = _parse_recipes(_text(recipes_html))
@@ -169,9 +175,25 @@ def build_advice(acct, base_url):
             sell.append({"section": section, "name": item, "held": held, "keep": keep_n,
                          "qty": qty, "price": price, "subtotal": qty * price, "kind": kind})
 
-    main = next(iter(recipes), None)
-    mats = recipes[main]["materials"] if main else []
     st = load_state(name)
+    area = (st.get("last_gather_start") or {}).get("area")
+    gather_names = set()
+    for rec in (st.get("gather_stats") or {}).get(area) or []:
+        gather_names.update((rec.get("drops") or {}).keys())
+    main = None
+    for rname, rinfo in recipes.items():
+        if rname in BEAST_PILLS:
+            continue
+        rmats = rinfo.get("materials") or []
+        if rmats and all(
+            normal_seeds.get(f"{rm}[种子]", 0) > 0 or rm in gather_names
+            for rm in rmats
+        ):
+            main = rname
+            break
+    if not main:
+        main = next((n for n in recipes if n not in BEAST_PILLS), None)
+    mats = recipes[main]["materials"] if main else []
     prev_main = st.get("main_recipe_prev")
     bottleneck_name = None
     bottleneck = 0
@@ -187,14 +209,13 @@ def build_advice(acct, base_url):
         for m, c in normal_herbs.items():
             if m not in mats:
                 add_sell("灵药", m, c, 5, "非主方药材（留5）")
-        seed_keep[f"{bottleneck_name}[种子]"] = 10
-        seed_keep[f"{mats[-1]}[种子]"] = 10  # 灵田播种目标，额外保护
+        # 新版灵田按“主方可炼丹数最大化”种三味药材，主方每味种子都要保留
+        for m in mats:
+            seed_keep[f"{m}[种子]"] = 10
         if prev_main and prev_main in recipes:
             pm = recipes[prev_main].get("materials") or []
-            if pm:
-                pbn = min(pm, key=lambda m: normal_herbs.get(m, 0))
-                seed_keep[f"{pbn}[种子]"] = 10
-                seed_keep[f"{pm[-1]}[种子]"] = 10
+            for m in pm:
+                seed_keep[f"{m}[种子]"] = 10
     else:
         for m, c in normal_herbs.items():
             add_sell("灵药", m, c, 5, "非主方药材（留5）")
@@ -216,7 +237,8 @@ def build_advice(acct, base_url):
             protected.add(bn)
             for m in bmats:
                 add_sell("灵兽灵药", m, beast_herbs.get(m, 0), bres, f"灵兽药材（{rname}）")
-            beast_seed_keep[f"{bn}[种子]"] = 10
+            for m in bmats:
+                beast_seed_keep[f"{m}[种子]"] = 10
     else:
         for m, c in beast_herbs.items():
             add_sell("灵兽灵药", m, c, 5, "灵兽药材（无配方留5）")
@@ -227,6 +249,39 @@ def build_advice(acct, base_url):
         k = beast_seed_keep.get(s, 0)
         add_sell("灵兽灵药种子", s, c, k, "灵兽瓶颈种子（留10）" if k else "灵兽非瓶颈种子")
 
+    protected_pills = set(BEAST_PILLS)
+    if main:
+        protected_pills.add(main)
+    if prev_main:
+        protected_pills.add(prev_main)
+    m = re.search(r"突破所需丹药\s*\n\s*([\u4e00-\u9fa5]+)", _text(realm_html))
+    if m:
+        protected_pills.add(m.group(1).strip())
+    for (name, wen), form in pill_forms.items():
+        if name in protected_pills:
+            continue
+        held = int(pill_bag.get((name, wen), {}).get("held", 0) or 0)
+        if held <= 0:
+            continue
+        qty = min(held, int(form.get("max") or held))
+        price = int(form.get("price") or 0)
+        if qty <= 0 or price <= 0:
+            continue
+        label = "无纹" if str(wen) == "0" else f"{wen}纹"
+        sell.append({
+            "section": form.get("section") or "丹药",
+            "name": f"{name}·{label}",
+            "bag_name": name,
+            "pill_name": name,
+            "wen": str(wen),
+            "held": held,
+            "keep": 0,
+            "qty": qty,
+            "price": price,
+            "subtotal": qty * price,
+            "kind": "丹药",
+        })
+
     sell_total = sum(x["subtotal"] for x in sell)
     after_stones = (stones or 0) + sell_total
 
@@ -234,7 +289,8 @@ def build_advice(acct, base_url):
     for section, items in bag.items():
         after = {}
         for item, count in items.items():
-            sold = sum(x["qty"] for x in sell if x["section"] == section and x["name"] == item)
+            sold = sum(x["qty"] for x in sell
+                       if x["section"] == section and x.get("bag_name", x["name"]) == item)
             rem = count - sold
             if rem > 0:
                 after[item] = rem
@@ -267,13 +323,12 @@ def build_advice(acct, base_url):
 
     notes = []
     if pill_locked:
-        notes.append(f"丹药暂不出售：下一地图门槛 {next_map or '未知'}，在此之前保留突破丹与灵兽丹")
+        notes.append(f"保留突破丹、主方/上一主方与灵兽丹；其余丹药按纹出售（下一地图门槛 {next_map or '未知'}）")
     else:
-        notes.append("已过下一地图门槛，可按需评估出售多余丹药")
-    notes.append("灵兽药材/种子已按“短板+10 / 短板种子留10”纳入建议；灵兽丹药仍不出售")
-    notes.append("灵田播种目标种子（主方最后一个药材）也保留 10 个，避免被卖")
+        notes.append("保留突破丹、主方/上一主方与灵兽丹；其余丹药按纹出售")
+    notes.append("灵田种子：主方/上一主方每味保留 10，灵兽每味保留 10")
     if prev_main:
-        notes.append(f"上一主方 {prev_main} 仍作为次优先继续炼制；其短板/最后种子各保留10，供灵田回退")
+        notes.append(f"上一主方 {prev_main} 作为次优先继续炼制；其每味种子同样保留 10")
 
     return {
         "at": now_str(),
@@ -288,6 +343,7 @@ def build_advice(acct, base_url):
         "bottleneck": {"name": bottleneck_name, "count": bottleneck} if mats else None,
         "protected": sorted(protected),
         "seed_kept": sorted(seed_keep),
+        "protected_pills": sorted(protected_pills),
         "beast_seed_kept": sorted(beast_seed_keep),
         "reserve": reserve,
         "stones": stones,
