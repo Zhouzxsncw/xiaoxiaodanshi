@@ -495,13 +495,11 @@ def _pick_recipe(option_texts, recipes, counts, priority):
 
 def _uniform_craft_once(b, recipe_name, count):
     """统一设置开炉。返回 ok / no_recipe / no_furnace / no_material / error。"""
-    page = _furnace_view(b)
-    if not _click_first(page, r"批量炼丹"):
-        return "error"
     try:
+        b.goto("/pill/batch")
+        page = b.page
         page.wait_for_selector("#uniform-pill-recipe", state="visible", timeout=8000)
     except Exception:
-        _click_first(page, r"关闭")
         return "error"
     try:
         tab = page.get_by_role("button", name=re.compile("^统一设置$"))
@@ -873,20 +871,6 @@ def _norm_text(s):
     return re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", s or "")
 
 
-def _open_batch_modal(page):
-    opened = _click_first(page, r"^批量种植$") or _visible_text_click(page, "批量种植")
-    if not opened:
-        return None
-    page.wait_for_timeout(800)
-    modal = page.locator("div.fixed.inset-0").filter(has_text="空闲灵田共").first
-    try:
-        if modal.count() == 0 or not modal.is_visible():
-            return None
-    except Exception:
-        return None
-    return modal
-
-
 def _uniform_plant_round(b, page, modal, seed, before_empty):
     """统一设置：一种种子一次种满全部空田。返回本轮统计，None 表示不可用。"""
     try:
@@ -919,6 +903,8 @@ def _uniform_plant_round(b, page, modal, seed, before_empty):
             page.wait_for_timeout(300)
         form = page.locator("form#plot-all-form")
         if form.count() == 0:
+            form = page.locator('form[action="/plot/plant-all"]')
+        if form.count() == 0:
             return None
         form.evaluate("f => f.requestSubmit()")
         try:
@@ -937,7 +923,8 @@ def _uniform_plant_round(b, page, modal, seed, before_empty):
 
 def _custom_plant_round(b, page, modal, total_empty, plan, fallbacks, mtxt=""):
     """逐块设置：单次最多 10 块，给每块地分别选种。"""
-    _click_first(page, r"展开逐块设置") or _visible_text_click(page, "展开逐块设置")
+    if not _click_first(page, r"展开逐块设置|逐块设置"):
+        _visible_text_click(page, "逐块设置")
     page.wait_for_timeout(600)
     form = modal.locator('form[action="/plot/plant-batch"]')
     selects = form.locator("select")
@@ -1007,41 +994,44 @@ def _custom_plant_round(b, page, modal, total_empty, plan, fallbacks, mtxt=""):
 
 def _batch_plant_round(b, plan, fallbacks):
     """一次批量种植：单一计划种子走统一设置，多种子走逐块设置。"""
-    b.goto("/plot", wait_ms=1000)
-    page = b.page
-    modal = _open_batch_modal(page)
-    if modal is None:
-        return None
     try:
-        mtxt = modal.inner_text()
+        b.goto("/plot/batch", wait_ms=1200)
+        page = b.page
+        page.wait_for_selector(
+            "form#plot-all-form, form[action='/plot/plant-all'], form[action='/plot/plant-batch']",
+            state="attached",
+            timeout=8000,
+        )
+    except Exception:
+        log.warning("灵田：批量种植页未加载出表单")
+    page = b.page
+    try:
+        mtxt = page.inner_text("body")
     except Exception:
         mtxt = ""
     m = re.search(r"空闲灵田共\s*(\d+)\s*块", mtxt)
-    total_empty = int(m.group(1)) if m else 0
+    total_empty = int(m.group(1)) if m else _plot_state(b)["empty"]
     if total_empty <= 0:
-        _click_first(page, r"关闭")
         return {}
     try:
-        tag = "farm_batch_modal"
+        tag = "farm_batch_page"
         screenshot(page, tag)
-        (STATE_DIR / (tag + ".html")).write_text(modal.inner_html(), encoding="utf-8")
+        (STATE_DIR / (tag + ".html")).write_text(page.content(), encoding="utf-8")
+        log.info("灵田：批量种植页：%s", one_line(mtxt)[:220])
     except Exception as e:
-        log.warning("灵田：保存批量弹窗失败：%s", e)
+        log.warning("灵田：保存批量页失败：%s", e)
 
-    if plan and len(set(plan)) == 1:
-        got = _uniform_plant_round(b, page, modal, plan[0], total_empty)
+    if plan and len(set(plan)) == 1 and len(plan) >= total_empty:
+        got = _uniform_plant_round(b, page, page, plan[0], total_empty)
         if got is not None:
             return got
-        b.goto("/plot", wait_ms=1000)
-        page = b.page
-        modal = _open_batch_modal(page)
-        if modal is None:
-            return None
         try:
-            mtxt = modal.inner_text()
+            b.goto("/plot/batch", wait_ms=1200)
+            page = b.page
+            page.wait_for_selector("form#plot-all-form, form[action='/plot/plant-batch']", state="attached", timeout=5000)
         except Exception:
-            mtxt = ""
-    return _custom_plant_round(b, page, modal, total_empty, plan, fallbacks, mtxt)
+            return None
+    return _custom_plant_round(b, page, page, total_empty, plan, fallbacks, mtxt)
 
 
 def _farm_plant_rounds(b, cfg, state, limit):
