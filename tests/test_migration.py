@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from bot.actions import _plan_feed, _priority_slots
+from bot.actions import BEAST_RECIPES, _plan_feed, _priority_slots
 from bot.browser import GameBrowser
 from bot.util import DEFAULT_AUTOMATION, parse_bag_html
 
@@ -74,6 +74,9 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(len(browser.context.calls), 1)
             self.assertNotIn("expires", browser.context.calls[0][0])
             self.assertTrue((profile / ".http-cookies-imported").exists())
+
+    def test_new_beast_recipe_is_registered(self):
+        self.assertIn("寻玑宝丹", BEAST_RECIPES)
 
     def test_beast_priority_slots_are_2_1_1_for_four_plots(self):
         self.assertEqual(

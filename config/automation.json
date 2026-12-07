@@ -73,7 +73,9 @@
       "青苌滋元丹": 0.4,
       "聚财纳宝丹": 0.4,
       "清霄凝露丹": 0.2
-    }
+    },
+    "beast_skip_recipes": [],
+    "plant_count": 1
   },
   "beast": {
     "enabled": true,
@@ -90,5 +92,9 @@
     "restart_margin_minutes": 2,
     "retry_minutes": 10,
     "idle_recheck_hours": 6
+  },
+  "meditation": {
+    "enabled": true,
+    "minutes": 5
   }
 }

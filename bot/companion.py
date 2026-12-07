@@ -37,17 +37,66 @@ def _end_cultivation(card):
     return _click_button(card, END_PATTERNS)
 
 
+def _snapshot(page, cap_cfg):
+    cards = page.locator("div.card.p-4")
+    out = []
+    for i in range(cards.count()):
+        card = cards.nth(i)
+        try:
+            text = card.inner_text()
+        except Exception:
+            continue
+        try:
+            name = card.locator("h3").first.inner_text().strip()
+        except Exception:
+            name = ""
+        if not name:
+            continue
+        maxed = "满级" in text
+        active = "静修中" in text
+        elapsed, cap = _elapsed_cap(text)
+        cap = cap if cap is not None else cap_cfg
+        remain = max(0, cap - elapsed) if active and elapsed is not None else None
+        out.append({
+            "card": card,
+            "name": name,
+            "text": text,
+            "active": active,
+            "maxed": maxed,
+            "cap": cap,
+            "remain": remain,
+        })
+    return out
+
+
+def _click_global(page, pattern):
+    btns = page.get_by_role("button", name=re.compile(pattern))
+    for i in range(btns.count()):
+        el = btns.nth(i)
+        try:
+            if el.is_visible() and el.is_enabled():
+                el.click()
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=15000)
+                except Exception:
+                    pass
+                page.wait_for_timeout(1800)
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def do_companion(b, cfg, state):
-    """维护已有道侣的静修：只重开静修，不自动寻找、安置或赠丹。"""
+    """用一键静修/一键结束维护全部道侣；只重开静修，不自动寻找、安置或赠丹。"""
     cap_cfg = int(cfg.get("cap_hours", 6) or 6) * 60
     margin = int(cfg.get("restart_margin_minutes", 2) or 0)
     retry = int(cfg.get("retry_minutes", 10) or 10)
 
     b.goto("/companion", wait_ms=1500)
     page = b.page
-    cards = page.locator("div.card.p-4")
-    total = cards.count()
-    if total == 0:
+    infos = _snapshot(page, cap_cfg)
+    if not infos:
         due = now_epoch() + float(cfg.get("idle_recheck_hours", 6) or 6) * 3600
         state.setdefault("next_due", {})["companion"] = due
         msg = "未发现道侣（自动寻找已关闭）"
@@ -55,79 +104,83 @@ def do_companion(b, cfg, state):
         return msg
 
     results = []
-    dues = []
-    for i in range(total):
-        card = cards.nth(i)
-        try:
-            text = card.inner_text()
-        except Exception:
-            continue
-        name = ""
-        try:
-            name = card.locator("h3").first.inner_text().strip()
-        except Exception:
-            pass
-        if not name:
-            continue
 
-        if "静修中" in text:
-            elapsed, cap = _elapsed_cap(text)
-            cap = cap if cap is not None else cap_cfg
-            if elapsed is None:
-                due = now_epoch() + retry * 60
-                results.append(f"{name} 静修中（未解析进度）")
-                dues.append(due)
-                continue
-            remain = max(0, cap - elapsed)
-            if remain > 0:
-                due = now_epoch() + max(60, (remain - margin) * 60)
-                results.append(f"{name} 静修中，剩余 {remain} 分钟")
-                dues.append(due)
-                continue
-            # 到达 6 小时上限后游戏仍显示“静修中”，必须先结束静修结算
-            if not _end_cultivation(card):
-                due = now_epoch() + retry * 60
-                results.append(f"{name} 已达上限但未找到结束静修按钮")
-                dues.append(due)
-                continue
-            page.wait_for_timeout(2000)
-            try:
-                text = card.inner_text()
-            except Exception:
-                text = ""
-            if "静修中" in text:
-                due = now_epoch() + retry * 60
-                results.append(f"{name} 已达上限，结束静修未生效")
-                dues.append(due)
-                continue
-            results.append(f"{name} 已达上限，已结束静修")
+    def active():
+        return [x for x in _snapshot(page, cap_cfg) if x["active"]]
 
-        if "已满级" in text or "满级" in text:
-            if not any(r.startswith(f"{name} 已达上限") for r in results):
-                results.append(f"{name} 已满级")
-            continue
+    def idle():
+        return [x for x in _snapshot(page, cap_cfg) if not x["active"] and not x["maxed"]]
 
-        if _start_cultivation(card):
-            page.wait_for_timeout(1800)
-            try:
-                text2 = card.inner_text()
-            except Exception:
-                text2 = ""
-            elapsed, cap = _elapsed_cap(text2)
-            if elapsed is not None:
-                cap = cap if cap is not None else cap_cfg
-                remain = max(0, cap - elapsed)
-                due = now_epoch() + max(60, (remain - margin) * 60)
-                results.append(f"{name} 已重新静修，剩余 {remain} 分钟")
-            else:
-                due = now_epoch() + retry * 60
-                results.append(f"{name} 已点击开始静修，待确认")
+    # 1) 有已到上限的，先逐卡结束；有闲置的同时只启动闲置
+    capped = [x for x in active() if x["remain"] is not None and x["remain"] <= 0]
+    pending_idle = idle()
+    if capped and pending_idle:
+        for x in capped:
+            if _end_cultivation(x["card"]):
+                page.wait_for_timeout(1600)
+        if _click_global(page, r"^一键静修$"):
+            results.append("一键静修已启动闲置道侣")
         else:
-            due = now_epoch() + retry * 60
-            results.append(f"{name} 闲置但未找到开始静修按钮（不自动安置）")
-        dues.append(due)
+            for x in idle():
+                if _start_cultivation(x["card"]):
+                    page.wait_for_timeout(1200)
+            results.append("已启动闲置道侣")
 
-    due = min(dues) if dues else now_epoch() + float(cfg.get("idle_recheck_hours", 6) or 6) * 3600
+    # 2) 有闲置就走一键静修
+    idle_now = idle()
+    if idle_now:
+        if _click_global(page, r"^一键静修$"):
+            results.append("一键静修已启动 %s 个道侣" % len(idle_now))
+        else:
+            for x in idle_now:
+                if _start_cultivation(x["card"]):
+                    page.wait_for_timeout(1200)
+            results.append("已逐卡启动闲置道侣")
+
+    # 3) 全部在修且都到上限：一键结束 + 一键静修
+    act = active()
+    if act and all(x["remain"] is not None and x["remain"] <= 0 for x in act):
+        if _click_global(page, r"^一键结束静修$"):
+            results.append("一键结束静修")
+            if not _click_global(page, r"^一键静修$"):
+                for x in idle():
+                    if _start_cultivation(x["card"]):
+                        page.wait_for_timeout(1200)
+                results.append("已逐卡重新静修")
+            else:
+                results.append("一键静修已重新开始")
+        else:
+            for x in act:
+                if _end_cultivation(x["card"]):
+                    page.wait_for_timeout(1200)
+            if idle():
+                if _click_global(page, r"^一键静修$"):
+                    results.append("一键静修已重新开始")
+                else:
+                    for x in idle():
+                        if _start_cultivation(x["card"]):
+                            page.wait_for_timeout(1200)
+                    results.append("已逐卡重新静修")
+
+    infos = _snapshot(page, cap_cfg)
+    act = [x for x in infos if x["active"]]
+    idle_now = [x for x in infos if not x["active"] and not x["maxed"]]
+    maxed = [x for x in infos if x["maxed"]]
+    if act:
+        rems = [x["remain"] if x["remain"] is not None else x["cap"] for x in act]
+        remain = max(rems)
+        due = now_epoch() + max(60, (remain - margin) * 60)
+        results.append("；".join(f"{x['name']} 剩余 {x['remain']} 分钟" for x in act))
+    elif idle_now:
+        due = now_epoch() + retry * 60
+        results.append("仍有闲置道侣，稍后重试")
+    elif maxed:
+        due = now_epoch() + float(cfg.get("idle_recheck_hours", 6) or 6) * 3600
+        results.append("道侣均已满级")
+    else:
+        due = now_epoch() + retry * 60
+        results.append("未读取到道侣状态，稍后重试")
+
     state.setdefault("next_due", {})["companion"] = due
     state["companion_checked_at"] = now_str()
     msg = "；".join(results) if results else "无可处理道侣"

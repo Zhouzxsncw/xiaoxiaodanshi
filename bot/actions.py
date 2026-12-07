@@ -530,11 +530,26 @@ def _uniform_craft_once(b, recipe_name, count):
             inp.fill(str(count))
             page.wait_for_timeout(300)
         btn = page.locator('button[type="submit"][form="pill-all-form"]').first
+
+        def ready():
+            return btn.count() and btn.is_visible() and btn.is_enabled()
+
         for _ in range(20):
-            if btn.count() and btn.is_visible() and btn.is_enabled():
+            if ready():
                 break
             page.wait_for_timeout(200)
-        if not (btn.count() and btn.is_visible() and btn.is_enabled()):
+        if not ready() and count > 1:
+            # VIP 多炼一颗但材料只够 1 颗时，回退到每炉 1 颗
+            try:
+                inp.fill("1")
+                page.wait_for_timeout(400)
+            except Exception:
+                pass
+            for _ in range(20):
+                if ready():
+                    break
+                page.wait_for_timeout(200)
+        if not ready():
             text = ""
             try:
                 text = btn.inner_text()
@@ -638,7 +653,7 @@ def _batch_craft(b, cfg, state):
             if attempts[recipe] >= 2:
                 tried.add(recipe)
             continue
-        log.info("统一炼丹：%s 开炉 %s 个", recipe, started)
+        log.info("统一炼丹：%s 开炉 %s 个（每炉 %s 颗）", recipe, started, per_furnace)
         picked_all.append(f"{recipe}×{started}" if started > 1 else recipe)
     return picked_all, transient
 
@@ -735,7 +750,7 @@ def do_alchemy(b, cfg, state):
 
 # ---------------- 灵田 ----------------
 
-BEAST_RECIPES = ("青苌滋元丹", "清霄凝露丹", "聚财纳宝丹")
+BEAST_RECIPES = ("青苌滋元丹", "清霄凝露丹", "聚财纳宝丹", "寻玑宝丹")
 
 
 def _plot_pages(b):
@@ -871,7 +886,7 @@ def _norm_text(s):
     return re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", s or "")
 
 
-def _uniform_plant_round(b, page, modal, seed, before_empty):
+def _uniform_plant_round(b, page, modal, seed, before_empty, plot_count=1):
     """统一设置：一种种子一次种满全部空田。返回本轮统计，None 表示不可用。"""
     try:
         tab = modal.get_by_role("button", name=re.compile("^统一设置$"))
@@ -899,7 +914,7 @@ def _uniform_plant_round(b, page, modal, seed, before_empty):
         page.wait_for_timeout(400)
         inp = modal.locator("#uniform-count")
         if inp.count():
-            inp.fill("1")
+            inp.fill(str(plot_count))
             page.wait_for_timeout(300)
         form = page.locator("form#plot-all-form")
         if form.count() == 0:
@@ -921,7 +936,7 @@ def _uniform_plant_round(b, page, modal, seed, before_empty):
     return {seed: planted} if planted > 0 else {}
 
 
-def _custom_plant_round(b, page, modal, total_empty, plan, fallbacks, mtxt=""):
+def _custom_plant_round(b, page, modal, total_empty, plan, fallbacks, mtxt="", plot_count=1):
     """逐块设置：单次最多 10 块，给每块地分别选种。"""
     if not _click_first(page, r"展开逐块设置|逐块设置"):
         _visible_text_click(page, "逐块设置")
@@ -932,11 +947,11 @@ def _custom_plant_round(b, page, modal, total_empty, plan, fallbacks, mtxt=""):
         selects = modal.locator("select")
     n_sel = min(selects.count(), total_empty, 10)
     try:
-        tag = "farm_batch_modal"
+        tag = "farm_batch_page"
         screenshot(page, tag)
-        (STATE_DIR / (tag + ".html")).write_text(modal.inner_html(), encoding="utf-8")
+        (STATE_DIR / (tag + ".html")).write_text(page.content(), encoding="utf-8")
     except Exception as e:
-        log.warning("灵田：保存批量弹窗失败：%s", e)
+        log.warning("灵田：保存批量页失败：%s", e)
     queue = list(plan)
     counts = {}
     assigned = 0
@@ -968,6 +983,12 @@ def _custom_plant_round(b, page, modal, total_empty, plan, fallbacks, mtxt=""):
                     log.warning("灵田：批量选种失败：%s", e)
         if not chosen:
             continue
+        count_input = form.locator('input[name="count"]').nth(i)
+        if count_input.count():
+            try:
+                count_input.fill(str(plot_count))
+            except Exception:
+                pass
         if queue and chosen == queue[0]:
             queue.pop(0)
         counts[chosen] = counts.get(chosen, 0) + 1
@@ -992,7 +1013,7 @@ def _custom_plant_round(b, page, modal, total_empty, plan, fallbacks, mtxt=""):
     return counts
 
 
-def _batch_plant_round(b, plan, fallbacks):
+def _batch_plant_round(b, plan, fallbacks, plot_count=1):
     """一次批量种植：单一计划种子走统一设置，多种子走逐块设置。"""
     try:
         b.goto("/plot/batch", wait_ms=1200)
@@ -1022,7 +1043,7 @@ def _batch_plant_round(b, plan, fallbacks):
         log.warning("灵田：保存批量页失败：%s", e)
 
     if plan and len(set(plan)) == 1 and len(plan) >= total_empty:
-        got = _uniform_plant_round(b, page, page, plan[0], total_empty)
+        got = _uniform_plant_round(b, page, page, plan[0], total_empty, plot_count)
         if got is not None:
             return got
         try:
@@ -1031,7 +1052,7 @@ def _batch_plant_round(b, plan, fallbacks):
             page.wait_for_selector("form#plot-all-form, form[action='/plot/plant-batch']", state="attached", timeout=5000)
         except Exception:
             return None
-    return _custom_plant_round(b, page, page, total_empty, plan, fallbacks, mtxt)
+    return _custom_plant_round(b, page, page, total_empty, plan, fallbacks, mtxt, plot_count)
 
 
 def _farm_plant_rounds(b, cfg, state, limit):
@@ -1056,7 +1077,7 @@ def _farm_plant_rounds(b, cfg, state, limit):
         if not plan and not fallbacks:
             log.info("灵田：没有可用种子，剩余 %s 块空田", empty)
             break
-        got = _batch_plant_round(b, plan, fallbacks)
+        got = _batch_plant_round(b, plan, fallbacks, int(cfg.get("plant_count", 1) or 1))
         if got is None:
             log.warning("灵田：批量种植失败，转逐块兜底")
             break
@@ -1121,6 +1142,7 @@ BEAST_PRIORITY = (
     ("qing", "青苌滋元丹"),
     ("jucai", "聚财纳宝丹"),
     ("xiao", "清霄凝露丹"),
+    ("xunji", "寻玑宝丹"),
 )
 
 
@@ -1149,6 +1171,8 @@ def _farm_plan(b, cfg, state, empty, in_flight):
     if forced:
         seed = forced if forced.endswith("[种子]") else forced + "[种子]"
         return [seed] * empty, [seed]
+
+    per_plot = max(1, int(cfg.get("plant_count", 1) or 1))
 
     sections = _bag_sections(b)
     normal = sections.get("灵药", {})
@@ -1209,16 +1233,34 @@ def _farm_plan(b, cfg, state, empty, in_flight):
         beast_mats[key] = mats
         for m in mats:
             cat_of.setdefault(m, key)
-    current = {"main": 0, "qing": 0, "jucai": 0, "xiao": 0}
+    current = {"main": 0, "qing": 0, "jucai": 0, "xiao": 0, "xunji": 0}
     for crop, n in (in_flight or {}).items():
         cat = cat_of.get(crop)
         if cat:
             current[cat] += int(n or 0)
 
+    skip_recipes = set(cfg.get("beast_skip_recipes") or [])
+    max_mode = "青苌滋元丹" in skip_recipes
+
+    def beast_group(lv):
+        if max_mode:
+            return 0 if lv >= 3 else 1
+        return 0 if lv in (1, 3, 4) else 1
+
+    beast_order = []
+    for key, rname in BEAST_PRIORITY:
+        if rname in skip_recipes:
+            log.info("灵田：灵兽丹方 %s 已满级不再种植，跳过", rname)
+            continue
+        lv = int((recipes.get(rname) or {}).get("level") or 0)
+        beast_order.append((key, rname, lv))
+    # 未满级：Lv4/Lv3/Lv1 同组优先，Lv2 最低；满级后：Lv4/Lv3 优先，Lv2 次之
+    beast_order.sort(key=lambda x: (beast_group(x[2]), -x[2]))
+
     skip_stock = int(cfg.get("beast_stock_skip", 50) or 0)
     available = []
-    for key, rname in BEAST_PRIORITY:
-        mats = beast_mats[key]
+    for key, rname, lv in beast_order:
+        mats = beast_mats.get(key) or []
         if not mats:
             continue
         if not any(beast_seeds.get(f"{m}[种子]", 0) > 0 for m in mats):
@@ -1229,23 +1271,23 @@ def _farm_plan(b, cfg, state, empty, in_flight):
         if skip_stock and stock >= skip_stock:
             log.info("灵田：灵兽 %s 药材库存 %s ≥ %s，本轮跳过", rname, stock, skip_stock)
             continue
-        available.append((key, rname, mats))
+        available.append((key, rname, mats, lv))
 
     beast_min = max(0, min(total, int(cfg.get("beast_min_plots", 4) or 0)))
-    seq = _priority_slots(beast_min, [k for k, _, _ in available])
-    beast_target = {"qing": 0, "jucai": 0, "xiao": 0}
+    seq = _priority_slots(beast_min, [k for k, _, _, _ in available])
+    beast_target = {"qing": 0, "jucai": 0, "xiao": 0, "xunji": 0}
     for key in seq:
         beast_target[key] += 1
     new_beast = {k: max(0, beast_target[k] - current[k]) for k in beast_target}
     if sum(new_beast.values()) > empty:
         # 空田不足时按优先级削减灵兽新增
         left = empty
-        for key, _, _ in available:
+        for key, _, _, _ in available:
             want = new_beast[key]
             new_beast[key] = min(want, left)
             left -= new_beast[key]
         for key in beast_target:
-            if key not in [k for k, _, _ in available]:
+            if key not in [k for k, _, _, _ in available]:
                 new_beast[key] = 0
     main_slots = max(0, empty - sum(new_beast.values()))
 
@@ -1257,20 +1299,23 @@ def _farm_plan(b, cfg, state, empty, in_flight):
         for m in main_mats
     }
     seed_main = {m: int(normal_seeds.get(f"{m}[种子]", 0) or 0) for m in main_mats}
+    seed_plots = {m: seed_main[m] // per_plot for m in main_mats}
+    missing_seed = [m for m in main_mats if seed_plots[m] == 0]
 
     def main_need(target):
         total_need = 0
         for m in main_mats:
-            n = max(0, int(target) - projected_main[m])
-            if n > seed_main[m]:
+            units = max(0, int(target) - projected_main[m])
+            plots = (units + per_plot - 1) // per_plot
+            if plots > seed_plots[m]:
                 return 10 ** 9
-            total_need += n
+            total_need += plots
         return total_need
 
     main_target = 0
     if main_mats:
         lo = min(projected_main.values())
-        hi = max(projected_main[m] + seed_main[m] for m in main_mats)
+        hi = max(projected_main[m] + seed_plots[m] * per_plot for m in main_mats)
         while lo < hi:
             mid = (lo + hi + 1) // 2
             if main_need(mid) <= main_slots:
@@ -1284,15 +1329,16 @@ def _farm_plan(b, cfg, state, empty, in_flight):
     if main_mats:
         order = sorted(main_mats, key=lambda m: (projected_main[m], m != main_mats[-1]))
         for m in order:
-            n = min(seed_main[m], max(0, main_target - projected_main[m]))
-            if n <= 0:
+            units = max(0, main_target - projected_main[m])
+            plots = min(seed_plots[m], (units + per_plot - 1) // per_plot)
+            if plots <= 0:
                 continue
             seed = f"{m}[种子]"
-            for _ in range(n):
+            for _ in range(plots):
                 plan.append(seed)
-            counts[seed] = counts.get(seed, 0) + n
-            normal_seeds[seed] = normal_seeds.get(seed, 0) - n
-            projected_main[m] += n
+            counts[seed] = counts.get(seed, 0) + plots
+            normal_seeds[seed] = normal_seeds.get(seed, 0) - plots * per_plot
+            projected_main[m] += plots * per_plot
 
     # 灵兽保底种植
     exp_jucai = _expected_gather(state, beast_mats.get("jucai") or []) if beast_mats.get("jucai") else {}
@@ -1304,19 +1350,54 @@ def _farm_plan(b, cfg, state, empty, in_flight):
                 + int((in_flight or {}).get(m, 0) or 0)
                 + int((exp_jucai if key == "jucai" else {}).get(m, 0) or 0)
             )
-    for key, rname, mats in available:
+    for key, rname, mats, _lv in available:
         slots = int(new_beast.get(key, 0) or 0)
         while slots > 0:
-            cands = [m for m in mats if int(beast_seeds.get(f"{m}[种子]", 0) or 0) > 0]
+            cands = [m for m in mats if int(beast_seeds.get(f"{m}[种子]", 0) or 0) >= per_plot]
             if not cands:
                 break
             m = min(cands, key=lambda x: (beast_projected[(key, x)], x != mats[-1]))
             seed = f"{m}[种子]"
             plan.append(seed)
             counts[seed] = counts.get(seed, 0) + 1
-            beast_seeds[seed] = beast_seeds.get(seed, 0) - 1
-            beast_projected[(key, m)] += 1
+            beast_seeds[seed] = beast_seeds.get(seed, 0) - per_plot
+            beast_projected[(key, m)] += per_plot
             slots -= 1
+
+    # 主方种子不足时，剩余空田只补灵兽药材，并在三门药材之间平衡
+    remaining = max(0, empty - len(plan))
+    extra_beasts = []
+    for key, rname, mats, lv in available:
+        if any(beast_seeds.get(f"{m}[种子]", 0) >= per_plot for m in mats):
+            extra_beasts.append((key, rname, mats, lv))
+    extra_added = 0
+    for group_id in (0, 1):
+        if remaining <= 0:
+            break
+        group = [x for x in extra_beasts if beast_group(x[3]) == group_id]
+        idx = 0
+        while remaining > 0:
+            progressed = False
+            for _ in range(len(group)):
+                key, rname, mats, _lv = group[idx % len(group)]
+                idx += 1
+                cands = [m for m in mats if int(beast_seeds.get(f"{m}[种子]", 0) or 0) >= per_plot]
+                if not cands:
+                    continue
+                m = min(cands, key=lambda x: (beast_projected[(key, x)], x != mats[-1]))
+                seed = f"{m}[种子]"
+                plan.append(seed)
+                counts[seed] = counts.get(seed, 0) + 1
+                beast_seeds[seed] = beast_seeds.get(seed, 0) - per_plot
+                beast_projected[(key, m)] += per_plot
+                remaining -= 1
+                extra_added += 1
+                progressed = True
+                break
+            if not progressed:
+                break
+    if extra_added:
+        log.info("灵田：剩余空田按灵兽优先级补种 %s 格", extra_added)
 
     fallbacks = []
 
@@ -1338,12 +1419,31 @@ def _farm_plan(b, cfg, state, empty, in_flight):
         if c > 0:
             add_fb(s)
 
+    # 最终保底：任何还有库存的种子都用来填空，尽量不留空田
+    remaining = max(0, empty - len(plan))
+    if remaining > 0:
+        inventory = dict(normal_seeds)
+        inventory.update(beast_seeds)
+        fallback_added = 0
+        for seed_name in fallbacks:
+            avail = int(inventory.get(seed_name, 0) or 0)
+            while remaining > 0 and avail >= per_plot:
+                plan.append(seed_name)
+                counts[seed_name] = counts.get(seed_name, 0) + 1
+                inventory[seed_name] = avail - per_plot
+                avail -= per_plot
+                remaining -= 1
+                fallback_added += 1
+        if fallback_added:
+            log.info("灵田：任意可用种子保底补种 %s 格", fallback_added)
+
     log.info("灵田计划：主方=%s 容量=%s 在田=%s 空田=%s；主方目标=%s 播种=%s；"
-             "灵兽保底 青苌%s/聚财%s/清霄%s（跳过库存充足项）",
-             main, total, current, empty, main_target, counts,
-             beast_target.get("qing", 0), beast_target.get("jucai", 0), beast_target.get("xiao", 0))
+             "每格 %s 颗；灵兽保底 青苌%s/聚财%s/清霄%s/寻玑%s（跳过库存充足项）；缺种子主方药材=%s",
+             main, total, current, empty, main_target, counts, per_plot,
+             beast_target.get("qing", 0), beast_target.get("jucai", 0),
+             beast_target.get("xiao", 0), beast_target.get("xunji", 0), missing_seed or "-")
     if len(plan) < empty:
-        log.info("灵田：计划 %s/%s 格；剩余由回退种子补位", len(plan), empty)
+        log.info("灵田：计划 %s/%s 格；种子不足，剩余空田将稍后重试", len(plan), empty)
     return plan, fallbacks
 
 
@@ -1423,8 +1523,10 @@ def do_farm(b, cfg, state):
         if g:
             due = min(due, g + 300)
     _set_due(state, "farm", due)
-    used = "、".join(f"{k}×{v}" for k, v in planted_counts.items()) or "-"
-    msg = f"收获 {harvested} 块，播种 {planted} 株（{used}），下次 {fmt_epoch(due)}"
+    per_plot = max(1, int(cfg.get("plant_count", 1) or 1))
+    used = "、".join(f"{k}×{v * per_plot}" for k, v in planted_counts.items()) or "-"
+    msg = (f"收获 {harvested} 块，播种 {planted} 格×{per_plot} 颗（{used}），"
+           f"下次 {fmt_epoch(due)}")
     log.info("灵田：%s", msg)
     return msg
 
@@ -1673,6 +1775,59 @@ def _beast_actions(b, cfg, infos):
                 _confirm_any(page)
                 results.append(f"{title} 已结束并重新派遣")
                 dues.append(now_epoch() + cap * 60)
+    return results, dues
+
+
+def _beast_all_actions(b, cfg, infos):
+    """一键结束/派出寻药；按钮不可用时回退到逐只处理。"""
+    page = b.page
+    cap = int(cfg.get("cap_hours", 6)) * 60
+    results = []
+    dues = []
+    stop_btn = page.get_by_role("button", name=re.compile("^一键结束寻药$"))
+    dispatch_btn = page.get_by_role("button", name=re.compile("^一键派出寻药$"))
+    if stop_btn.count() == 0 and dispatch_btn.count() == 0:
+        return _beast_actions(b, cfg, infos)
+
+    at_cap = any(i.get("out") and int(i.get("minutes") or 0) >= max(0, cap - 2) for i in infos)
+    idle = [i for i in infos if not i.get("out")]
+    if at_cap:
+        if _click_first(page, r"^一键结束寻药$"):
+            page.wait_for_timeout(2200)
+            results.append("一键结束寻药")
+            b.goto("/pet", wait_ms=1500)
+            infos = _cards_info(page)
+        if _click_first(page, r"^一键派出寻药$"):
+            page.wait_for_timeout(2200)
+            b.goto("/pet", wait_ms=1200)
+            infos = _cards_info(page)
+            n = sum(1 for i in infos if i.get("out"))
+            results.append(f"一键派出寻药（{n} 只）")
+            for i in infos:
+                if i.get("out"):
+                    dues.append(now_epoch() + max(60, cap - int(i.get("minutes") or 0)) * 60)
+        else:
+            results.append("一键派出寻药不可用")
+            dues.append(now_epoch() + 600)
+    elif idle:
+        if _click_first(page, r"^一键派出寻药$"):
+            page.wait_for_timeout(2200)
+            b.goto("/pet", wait_ms=1200)
+            infos = _cards_info(page)
+            n = sum(1 for i in infos if i.get("out"))
+            results.append(f"一键派出寻药（{n} 只）")
+            for i in infos:
+                if i.get("out"):
+                    dues.append(now_epoch() + max(60, cap - int(i.get("minutes") or 0)) * 60)
+        else:
+            results.append("一键派出寻药不可用")
+            dues.append(now_epoch() + 600)
+    else:
+        for i in infos:
+            if i.get("out"):
+                dues.append(now_epoch() + max(60, cap - int(i.get("minutes") or 0)) * 60)
+    if any(not i.get("out") for i in infos):
+        dues.append(now_epoch() + 600)
     return results, dues
 
 
@@ -2013,7 +2168,7 @@ def do_beast(b, cfg, state):
         if res.get("due"):
             feed_dues.append(res["due"])
 
-    results, dues = _beast_actions(b, cfg, infos)
+    results, dues = _beast_all_actions(b, cfg, infos)
     if results:
         ad = _get_due(state, "alchemy")
         _set_due(state, "alchemy", min(ad, now_epoch() + 90) if ad else now_epoch() + 90)

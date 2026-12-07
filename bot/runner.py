@@ -17,6 +17,7 @@ from .actions import (
 )
 from .browser import GameBrowser
 from .companion import do_companion
+from .meditation import do_meditation
 from .maintenance import maybe_profile_cleanup, maybe_safe_cleanup
 from .util import (
     BASE_DIR,
@@ -37,6 +38,7 @@ from .util import (
 
 TASKS = [
     ("signin", "签到", "signin", do_signin),
+    ("meditation", "洞府静修", "meditation", do_meditation),
     ("gather", "采药", "gather", do_gather),
     ("alchemy", "炼丹", "alchemy", do_alchemy),
     ("farm", "灵田", "farm", do_farm),

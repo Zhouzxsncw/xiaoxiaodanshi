@@ -216,6 +216,7 @@ DEFAULT_AUTOMATION = {
         "file_timeout_seconds": 300,
     },
     "signin": {"enabled": True},
+    "meditation": {"enabled": True, "minutes": 5},
     "gather": {
         "enabled": True,
         "cap_hours": 6,
