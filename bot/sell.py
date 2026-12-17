@@ -140,6 +140,75 @@ def execute_sales(account_name, sell_list, protected=None):
     }
 
 
+def plain_beast_pill_plan(forms, keep=1):
+    """从坊市出售表单里挑出无纹灵兽丹药，每种保留 keep 颗；有纹不动。"""
+    plan = []
+    for (name, wen), f in sorted((forms or {}).items()):
+        if f.get("section") != "灵兽丹药" or str(wen) != "0":
+            continue
+        held = min(int(f.get("held") or 0), int(f.get("max") or 0))
+        price = int(f.get("price") or 0)
+        qty = held - max(0, int(keep))
+        if qty <= 0 or price <= 0:
+            continue
+        plan.append({
+            "name": name,
+            "wen": "0",
+            "held": held,
+            "keep": int(keep),
+            "qty": qty,
+            "price": price,
+            "subtotal": qty * price,
+        })
+    return plan
+
+
+def sell_plain_beast_pills(account_name, keep=1, limit=None):
+    """出售无纹灵兽丹药，每种保留 keep 颗；limit 用于小批量验证。"""
+    auto, _ = load_accounts()
+    base = auto.get("base_url", "https://og2.ycorb.com").rstrip("/")
+    cookies = _load_cookies(account_name)
+    if not cookies:
+        raise RuntimeError("无登录 Cookie，请先让机器人登录一次")
+    _, html = _fetch(base + "/market?tab=sell", cookies)
+    plan = plain_beast_pill_plan(parse_pill_forms_html(html), keep)
+    left = int(limit) if limit else None
+    sold = []
+    total = 0
+    for item in plan:
+        if left is not None and left <= 0:
+            break
+        _, fresh = _fetch(base + "/market?tab=sell", cookies)
+        f = parse_pill_forms_html(fresh).get((item["name"], "0"))
+        if not f:
+            sold.append({"name": item["name"], "qty": 0, "ok": False, "error": "未找到出售表单"})
+            continue
+        held = min(int(f.get("held") or 0), int(f.get("max") or 0))
+        qty = held - max(0, int(keep))
+        if left is not None:
+            qty = min(qty, left)
+        if qty <= 0:
+            sold.append({"name": item["name"], "qty": 0, "ok": False, "error": "当前无可出售数量"})
+            continue
+        price = int(f.get("price") or 0)
+        try:
+            _, resp_html = _post_form(base, f["action"], f["csrf"], qty, cookies, wen="0")
+            err = re.search(r"(数量不足|灵石不足|出售失败|操作失败|验证失败|无权)", _text(resp_html))
+            if err:
+                sold.append({"name": item["name"], "qty": qty, "ok": False, "error": err.group(1)})
+                continue
+            log.info("[%s] 出售无纹灵兽丹药：%s ×%s（+%s 灵石）",
+                     account_name, item["name"], qty, qty * price)
+            sold.append({"name": item["name"], "qty": qty, "ok": True,
+                         "price": price, "subtotal": qty * price})
+            total += qty * price
+            if left is not None:
+                left -= qty
+        except Exception as e:
+            sold.append({"name": item["name"], "qty": qty, "ok": False, "error": str(e)})
+    return {"ok": any(x["ok"] for x in sold), "sold": sold, "total": total}
+
+
 def sell_advice_for(account_name):
     auto, accounts = load_accounts()
     acct = next((a for a in accounts if a["name"] == account_name), None)

@@ -19,7 +19,7 @@ from .util import (
 )
 
 ACCOUNTS_FILE = CONFIG_DIR / "accounts.json"
-DASHBOARD_URL = "http://127.0.0.1:8765"
+DASHBOARD_URL = "http://127.0.0.1:8766"
 ACCOUNTS_NOTE = "多账号配置（账号/密码仅保存在本机）。新增账号可在启动器里操作。"
 
 
@@ -373,12 +373,12 @@ class Launcher(tk.Tk):
             self.set_status("尚未添加账号")
             return
         if self.proc_web is None or self.proc_web.poll() is not None:
-            self.proc_web = _spawn(["web", "--port", "8765", "--open"])
+            self.proc_web = _spawn(["web", "--port", "8766", "--open"])
             log.info("启动状态面板")
         if self.proc_bot is None or self.proc_bot.poll() is not None:
             self.proc_bot = _spawn(["run"])
             log.info("启动挂机进程")
-        self.set_status("挂机运行中；面板已自动打开（http://127.0.0.1:8765）。")
+        self.set_status("挂机运行中；面板已自动打开（http://127.0.0.1:8766）。")
         self.btn_start.config(state="disabled")
         self.btn_stop.config(state="normal")
         self._set_tray_title("小小丹师 · 挂机中")
@@ -403,7 +403,7 @@ class Launcher(tk.Tk):
 
     def open_dashboard(self):
         if self.proc_web is None or self.proc_web.poll() is not None:
-            self.proc_web = _spawn(["web", "--port", "8765"])
+            self.proc_web = _spawn(["web", "--port", "8766"])
             self.after(1200, lambda: webbrowser.open(DASHBOARD_URL))
         else:
             webbrowser.open(DASHBOARD_URL)

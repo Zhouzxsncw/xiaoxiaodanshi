@@ -8,7 +8,7 @@ Type=simple
 WorkingDirectory=__PROJECT_DIR__
 Environment=PYTHONUNBUFFERED=1
 Environment=TZ=Asia/Shanghai
-ExecStart="__PROJECT_DIR__/.venv/bin/python" "__PROJECT_DIR__/bot.py" web --host 127.0.0.1 --port 8765
+ExecStart="__PROJECT_DIR__/.venv/bin/python" "__PROJECT_DIR__/bot.py" web --host 127.0.0.1 --port 8766
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30

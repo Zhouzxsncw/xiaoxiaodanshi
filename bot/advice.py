@@ -150,7 +150,15 @@ def build_advice(acct, base_url):
     pill_forms = parse_pill_forms_html(market_html)
     stones = _parse_stones(bag_text)
     prices = _parse_prices(market_text)
-    recipes = _parse_recipes(_text(recipes_html))
+    recipes_text = _text(recipes_html)
+    recipes = _parse_recipes(recipes_text)
+    pm = re.search(r"第\s*\d+\s*/\s*(\d+)\s*页", recipes_text)
+    for page in range(2, (int(pm.group(1)) if pm else 1) + 1):
+        try:
+            _, html = _fetch(base_url + f"/pill?tab=recipe&rpage={page}", cookies)
+            recipes.update(_parse_recipes(_text(html)))
+        except Exception as e:
+            log.warning("丹方第 %s 页读取失败：%s", page, e)
     beast_recipes = _parse_recipes(_text(beast_recipes_html))
     purch_recipes, furnaces = _parse_market(market_text)
     city = _parse_city(_text(city_html))

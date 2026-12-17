@@ -69,6 +69,7 @@ def _get_due(state, key):
 
 # ---------------- 签到 ----------------
 
+
 def do_signin(b, cfg, state):
     _set_due(state, "signin", next_midnight_epoch())
     if state.get("last_signin_date") == today_str():
@@ -90,6 +91,7 @@ def do_signin(b, cfg, state):
 
 
 # ---------------- 采药 ----------------
+
 
 def _gather_state(b):
     text = b.body()
@@ -317,6 +319,7 @@ def force_switch_gather(b, cfg, state):
 
 # ---------------- 炼丹 ----------------
 
+
 def _batch_dialog(page):
     if _click_first(page, r"全选|全部选择"):
         page.wait_for_timeout(400)
@@ -451,10 +454,19 @@ def _parse_recipes(b):
                 "materials": herbs,
             }
 
-    b.goto("/pill?tab=recipe")
-    parse_page(b.body())
-    b.goto("/pet?tab=recipe")
-    parse_page(b.body())
+    def load_all(base_url):
+        b.goto(base_url)
+        body = b.body()
+        parse_page(body)
+        m = re.search(r"第\s*\d+\s*/\s*(\d+)\s*页", body)
+        pages = int(m.group(1)) if m else 1
+        sep = "&" if "?" in base_url else "?"
+        for p in range(2, pages + 1):
+            b.goto(f"{base_url}{sep}rpage={p}")
+            parse_page(b.body())
+
+    load_all("/pill?tab=recipe")
+    load_all("/pet?tab=recipe")
     return recipes
 
 
@@ -607,7 +619,7 @@ def _batch_craft(b, cfg, state):
     tried = set()
     attempts = {}
     transient = False
-    for _ in range(8):
+    for _ in range(30):
         _furnace_view(b)
         m = re.search(r"空闲丹炉\s*(\d+)", b.body())
         idle = int(m.group(1)) if m else 0
@@ -1156,13 +1168,9 @@ def _gather_herb_names(state):
 
 
 def _priority_slots(n, keys):
-    seq = []
-    while len(seq) < n:
-        for k in keys:
-            if len(seq) >= n:
-                break
-            seq.append(k)
-    return seq
+    if n <= 0 or not keys:
+        return []
+    return [keys[i % len(keys)] for i in range(n)]
 
 
 def _farm_plan(b, cfg, state, empty, in_flight):
@@ -1241,10 +1249,12 @@ def _farm_plan(b, cfg, state, empty, in_flight):
 
     skip_recipes = set(cfg.get("beast_skip_recipes") or [])
     max_mode = "青苌滋元丹" in skip_recipes
+    skip_seeds = set()
+    for rname in skip_recipes:
+        for m in (recipes.get(rname) or {}).get("materials") or []:
+            skip_seeds.add(f"{m}[种子]")
 
     def beast_group(lv):
-        if max_mode:
-            return 0 if lv >= 3 else 1
         return 0 if lv in (1, 3, 4) else 1
 
     beast_order = []
@@ -1254,10 +1264,13 @@ def _farm_plan(b, cfg, state, empty, in_flight):
             continue
         lv = int((recipes.get(rname) or {}).get("level") or 0)
         beast_order.append((key, rname, lv))
-    # 未满级：Lv4/Lv3/Lv1 同组优先，Lv2 最低；满级后：Lv4/Lv3 优先，Lv2 次之
-    beast_order.sort(key=lambda x: (beast_group(x[2]), -x[2]))
+    if max_mode:
+        # felix：严格 Lv4 → Lv3 → Lv2 递减
+        beast_order.sort(key=lambda x: -x[2])
+    else:
+        # 未满级：Lv4/Lv3/Lv1 同组优先，Lv2 最低
+        beast_order.sort(key=lambda x: (beast_group(x[2]), -x[2]))
 
-    skip_stock = int(cfg.get("beast_stock_skip", 50) or 0)
     available = []
     for key, rname, lv in beast_order:
         mats = beast_mats.get(key) or []
@@ -1265,11 +1278,6 @@ def _farm_plan(b, cfg, state, empty, in_flight):
             continue
         if not any(beast_seeds.get(f"{m}[种子]", 0) > 0 for m in mats):
             log.info("灵田：灵兽 %s 无种子，跳过", rname)
-            continue
-        stock = min(int(beast_herbs.get(m, 0) or 0) + int((in_flight or {}).get(m, 0) or 0)
-                    for m in mats)
-        if skip_stock and stock >= skip_stock:
-            log.info("灵田：灵兽 %s 药材库存 %s ≥ %s，本轮跳过", rname, stock, skip_stock)
             continue
         available.append((key, rname, mats, lv))
 
@@ -1371,10 +1379,16 @@ def _farm_plan(b, cfg, state, empty, in_flight):
         if any(beast_seeds.get(f"{m}[种子]", 0) >= per_plot for m in mats):
             extra_beasts.append((key, rname, mats, lv))
     extra_added = 0
-    for group_id in (0, 1):
+    if max_mode:
+        levels = sorted({x[3] for x in extra_beasts}, reverse=True)
+        beast_groups = [[x for x in extra_beasts if x[3] == lv] for lv in levels]
+    else:
+        beast_groups = [[x for x in extra_beasts if beast_group(x[3]) == g] for g in (0, 1)]
+    for group in beast_groups:
+        if not group:
+            continue
         if remaining <= 0:
             break
-        group = [x for x in extra_beasts if beast_group(x[3]) == group_id]
         idx = 0
         while remaining > 0:
             progressed = False
@@ -1413,32 +1427,60 @@ def _farm_plan(b, cfg, state, empty, in_flight):
         for m in reversed(pm):
             add_fb(f"{m}[种子]")
     for s, c in normal_seeds.items():
-        if c > 0:
+        if c > 0 and s not in skip_seeds:
             add_fb(s)
     for s, c in beast_seeds.items():
-        if c > 0:
+        if c > 0 and s not in skip_seeds:
+            add_fb(s)
+    # 满级灵兽方种子优先度最低，但保底时仍可用于填空，避免空田闲置
+    for s, c in list(normal_seeds.items()) + list(beast_seeds.items()):
+        if c > 0 and s in skip_seeds:
             add_fb(s)
 
-    # 最终保底：任何还有库存的种子都用来填空，尽量不留空田
+    # 最终保底：剩余空田按「哪味最缺种哪味」轮转补满，满级丹方种子只在别无选择时使用
     remaining = max(0, empty - len(plan))
     if remaining > 0:
         inventory = dict(normal_seeds)
         inventory.update(beast_seeds)
+
+        def herb_of(seed_name):
+            return seed_name[:-4] if seed_name.endswith("[种子]") else seed_name
+
+        stock_now = {}
+        for src in (normal, beast_herbs):
+            for k, v in src.items():
+                stock_now[k] = int(stock_now.get(k, 0) or 0) + int(v or 0)
+        for crop, n in (in_flight or {}).items():
+            stock_now[crop] = int(stock_now.get(crop, 0) or 0) + int(n or 0)
+        for s, n in counts.items():
+            herb = herb_of(s)
+            stock_now[herb] = int(stock_now.get(herb, 0) or 0) + int(n or 0) * per_plot
+
         fallback_added = 0
-        for seed_name in fallbacks:
-            avail = int(inventory.get(seed_name, 0) or 0)
-            while remaining > 0 and avail >= per_plot:
-                plan.append(seed_name)
-                counts[seed_name] = counts.get(seed_name, 0) + 1
-                inventory[seed_name] = avail - per_plot
-                avail -= per_plot
-                remaining -= 1
-                fallback_added += 1
+        while remaining > 0:
+            cands = [s for s in fallbacks if int(inventory.get(s, 0) or 0) >= per_plot]
+            if not cands:
+                break
+            seed_name = min(
+                cands,
+                key=lambda s: (
+                    s in skip_seeds,
+                    int(stock_now.get(herb_of(s), 0) or 0),
+                    fallbacks.index(s),
+                ),
+            )
+            plan.append(seed_name)
+            counts[seed_name] = counts.get(seed_name, 0) + 1
+            inventory[seed_name] = int(inventory.get(seed_name, 0) or 0) - per_plot
+            herb = herb_of(seed_name)
+            stock_now[herb] = int(stock_now.get(herb, 0) or 0) + per_plot
+            remaining -= 1
+            fallback_added += 1
         if fallback_added:
-            log.info("灵田：任意可用种子保底补种 %s 格", fallback_added)
+            log.info("灵田：剩余空田按缺口平衡保底补种 %s 格", fallback_added)
 
     log.info("灵田计划：主方=%s 容量=%s 在田=%s 空田=%s；主方目标=%s 播种=%s；"
-             "每格 %s 颗；灵兽保底 青苌%s/聚财%s/清霄%s/寻玑%s（跳过库存充足项）；缺种子主方药材=%s",
+             "每格 %s 颗；灵兽保底 青苌%s/聚财%s/清霄%s/寻玑%s；缺种子主方药材=%s",
              main, total, current, empty, main_target, counts, per_plot,
              beast_target.get("qing", 0), beast_target.get("jucai", 0),
              beast_target.get("xiao", 0), beast_target.get("xunji", 0), missing_seed or "-")
@@ -1489,6 +1531,7 @@ def do_farm(b, cfg, state):
     st4 = _plot_state(b)
     planted = max(0, empty - st4["empty"])
     now = now_epoch()
+    starved = False
     if st4["empty"] > 0:
         log.warning("灵田：仍有 %s 块空田未种下", st4["empty"])
     if harvested:
@@ -1504,6 +1547,7 @@ def do_farm(b, cfg, state):
             due = now + 300
             log.warning("灵田：仍有 %s 块空田，5 分钟后重试补种", st4["empty"])
         else:
+            starved = True
             if st4["growing"] and st4["min_mins"]:
                 due = now + (st4["min_mins"] + 1) * 60
             else:
@@ -1523,6 +1567,7 @@ def do_farm(b, cfg, state):
         if g:
             due = min(due, g + 300)
     _set_due(state, "farm", due)
+    state["farm_seed_starved"] = starved
     per_plot = max(1, int(cfg.get("plant_count", 1) or 1))
     used = "、".join(f"{k}×{v * per_plot}" for k, v in planted_counts.items()) or "-"
     msg = (f"收获 {harvested} 块，播种 {planted} 格×{per_plot} 颗（{used}），"
@@ -1531,7 +1576,91 @@ def do_farm(b, cfg, state):
     return msg
 
 
+def refill_for_seed_shortage(b, auto, state):
+    """灵田完全没有种子可种时：采药/灵兽已挂超过阈值就提前结算并重新挂机。"""
+    farm_cfg = auto.get("farm", {}) or {}
+    if not farm_cfg.get("seed_shortage_refill"):
+        return None
+    min_elapsed = max(1, int(farm_cfg.get("seed_shortage_min_elapsed_minutes", 180) or 180))
+    msgs = []
+
+    gcfg = auto.get("gather", {}) or {}
+    if gcfg.get("enabled", True):
+        b.goto("/wild", wait_ms=1200)
+        text, minutes, area = _gather_state(b)
+        if "采药中" in text and minutes is not None and minutes >= min_elapsed:
+            current_area = area.split("·")[-1].strip() if area else None
+            if _click_first(b.page, r"结束挂机"):
+                b.page.wait_for_timeout(2200)
+                m = re.search(r"本次采药[^\n]*", b.body())
+                settle = m.group(0) if m else "已结束挂机"
+                log.info("灵田缺种：采药提前结算（已挂 %s 分钟）：%s", minutes, settle)
+                state["last_gather_settle"] = {"at": now_str(), "msg": settle}
+                _record_gather_stats(state, current_area, settle)
+                cap = int(gcfg.get("cap_hours", 6)) * 60
+                margin = int(gcfg.get("restart_margin_minutes", 2))
+                restarted = _start_gather(b, state, cap, margin, current_area)
+                msgs.append(f"采药提前结算并重挂（{restarted or '重挂失败'}）")
+            else:
+                msgs.append("采药未找到「结束挂机」")
+        else:
+            msgs.append(f"采药未达提前结算条件（已挂 {minutes} 分钟）")
+
+    bcfg = auto.get("beast", {}) or {}
+    if bcfg.get("enabled", True):
+        b.goto("/pet", wait_ms=1500)
+        page = b.page
+        tab = page.get_by_role("link", name=re.compile("我的灵兽"))
+        if tab.count():
+            try:
+                tab.first.click()
+                page.wait_for_timeout(1000)
+            except Exception:
+                pass
+        out = [i for i in _cards_info(page)
+               if i.get("out") and int(i.get("minutes") or 0) >= min_elapsed]
+        if out:
+            stopped = _click_first(page, r"^一键结束寻药$")
+            if not stopped:
+                for i in out:
+                    card = _beast_card(page, i["title"])
+                    btn = _first_enabled(_btn(page, r"结束寻药", card)) if card else None
+                    if btn:
+                        btn.click()
+                        page.wait_for_timeout(2000)
+                        b.goto("/pet", wait_ms=1500)
+                        page = b.page
+                        stopped = True
+            if stopped:
+                if not _click_first(page, r"^一键派出寻药$"):
+                    for i in _cards_info(page):
+                        if i.get("out"):
+                            continue
+                        card = _beast_card(page, i["title"])
+                        dep = _first_enabled(_btn(page, r"派遣|寻药|外出", card)) if card else None
+                        if dep:
+                            dep.click()
+                            page.wait_for_timeout(1800)
+                            _confirm_any(page)
+                            b.goto("/pet", wait_ms=1200)
+                            page = b.page
+                n = sum(1 for i in _cards_info(page) if i.get("out"))
+                log.info("灵田缺种：灵兽提前结束寻药并重派（%s 只已挂超 %s 分钟，现 %s 只在寻药）",
+                         len(out), min_elapsed, n)
+                msgs.append(f"灵兽提前结束并重派（{len(out)} 只已挂超 {min_elapsed} 分钟）")
+            else:
+                msgs.append("灵兽未找到结束寻药按钮")
+        else:
+            msgs.append("灵兽未达提前结算条件")
+
+    state["farm_seed_starved"] = False
+    if msgs:
+        _set_due(state, "farm", now_epoch())
+    return "；".join(msgs) if msgs else None
+
+
 # ---------------- 状态探测（面板用） ----------------
+
 
 def compute_advice(info):
     sp = info.get("spirit")
@@ -1592,6 +1721,7 @@ def probe_status(b, cfg, state):
 
 
 # ---------------- 灵兽（实验性） ----------------
+
 
 def _beast_card(page, name):
     loc = page.get_by_text(name, exact=False)
@@ -1668,48 +1798,6 @@ def _feed_via_form(page, beast_name, pill, wen):
     return False
 
 
-def _feed_via_visible(page, beast_name, pill, wen):
-    """打开可见喂食弹窗并点击对应丹药的“喂食”按钮。"""
-    card = _beast_card(page, beast_name)
-    if not card:
-        return False
-    feed_btn = _first_enabled(_btn(page, r"喂食", card))
-    if not feed_btn:
-        return False
-    try:
-        feed_btn.click()
-    except Exception:
-        return False
-    page.wait_for_timeout(900)
-    forms = page.locator("form[action$='/feed']")
-    for i in range(forms.count()):
-        f = forms.nth(i)
-        try:
-            if not f.is_visible():
-                continue
-            txt = f.text_content() or ""
-        except Exception:
-            continue
-        if pill not in txt:
-            continue
-        w = None
-        try:
-            w = f.locator("input[name=wen]").get_attribute("value")
-        except Exception:
-            pass
-        if wen is None:
-            if str(w) not in FEED_WENS:
-                continue
-        elif str(wen) != str(w):
-            continue
-        btn = _first_enabled(f.get_by_role("button", name=re.compile("喂食")))
-        if btn:
-            btn.click()
-            page.wait_for_timeout(1800)
-            return True
-    return False
-
-
 def _cards_info(page):
     info = []
     cards = page.locator(".card[x-data]")
@@ -1732,6 +1820,11 @@ def _cards_info(page):
     return info
 
 
+def _dispatch_due(cap, minutes):
+    """下次检查寻药上限的时间；已超时也至少 1 分钟后再查，避免立刻空转。"""
+    return now_epoch() + max(1, int(cap) - int(minutes or 0)) * 60
+
+
 def _beast_actions(b, cfg, infos):
     """对需要续派的灵兽执行结束/重派；返回 (results, dispatch_dues)。"""
     page = b.page
@@ -1741,7 +1834,7 @@ def _beast_actions(b, cfg, infos):
     for info in infos:
         title = info["title"]
         if info["out"] and info["minutes"] < max(0, cap - 2):
-            dues.append(now_epoch() + (cap - info["minutes"]) * 60)
+            dues.append(_dispatch_due(cap, info["minutes"]))
             continue
         if not info["out"]:
             # 重新定位并派遣
@@ -1805,7 +1898,7 @@ def _beast_all_actions(b, cfg, infos):
             results.append(f"一键派出寻药（{n} 只）")
             for i in infos:
                 if i.get("out"):
-                    dues.append(now_epoch() + max(60, cap - int(i.get("minutes") or 0)) * 60)
+                    dues.append(_dispatch_due(cap, i.get("minutes")))
         else:
             results.append("一键派出寻药不可用")
             dues.append(now_epoch() + 600)
@@ -1818,14 +1911,14 @@ def _beast_all_actions(b, cfg, infos):
             results.append(f"一键派出寻药（{n} 只）")
             for i in infos:
                 if i.get("out"):
-                    dues.append(now_epoch() + max(60, cap - int(i.get("minutes") or 0)) * 60)
+                    dues.append(_dispatch_due(cap, i.get("minutes")))
         else:
             results.append("一键派出寻药不可用")
             dues.append(now_epoch() + 600)
     else:
         for i in infos:
             if i.get("out"):
-                dues.append(now_epoch() + max(60, cap - int(i.get("minutes") or 0)) * 60)
+                dues.append(_dispatch_due(cap, i.get("minutes")))
     if any(not i.get("out") for i in infos):
         dues.append(now_epoch() + 600)
     return results, dues
@@ -1938,11 +2031,7 @@ def _plan_feed(opts, need):
     return plan, total
 
 
-def _feed_visible_any(page, beast_name, pill):
-    return _feed_via_visible(page, beast_name, pill, None)
-
-
-def _feed_for_upgrade_or_buff(page, beast_name, pill, wen=None):
+def _feed_for_upgrade_or_buff(page, beast_name, pill):
     """普通/1纹/2纹计入灵气；够升级则按低阶优先喂到升级，否则喂 1 颗续加持。"""
     card = _beast_card(page, beast_name)
     if not card:
@@ -1993,148 +2082,136 @@ def _feed_for_upgrade_or_buff(page, beast_name, pill, wen=None):
     return False
 
 
-def _beast_targets(cfg):
-    raw = cfg.get("beasts")
-    out = []
-    if isinstance(raw, list) and raw:
-        for item in raw:
-            if not isinstance(item, dict) or not item.get("enabled", True):
-                continue
-            name = (item.get("name") or "").strip()
-            if not name:
-                continue
-            try:
-                before = float(item.get("feed_before_hours", cfg.get("feed_before_hours", 8)))
-            except Exception:
-                before = 8
-            out.append({
-                "name": name,
-                "pill": (item.get("feed_pill") or "").strip(),
-                "wen": item.get("feed_wen", cfg.get("feed_wen", 0)),
-                "before_hours": before,
-            })
-        if out:
-            return out
-    name = (cfg.get("beast_name") or "").strip()
-    if name:
-        try:
-            before = float(cfg.get("feed_before_hours", 8))
-        except Exception:
-            before = 8
-        out.append({
-            "name": name,
-            "pill": (cfg.get("feed_pill") or "").strip(),
-            "wen": cfg.get("feed_wen", 0),
-            "before_hours": before,
-        })
-    return out
-
-
-def _manage_beast_target(b, page, infos, tgt, cap, state):
-    """按单只灵兽检查加持、缺药和喂食；返回 {name,fed,remain,due,note}。"""
-    now = now_epoch()
-    name = tgt["name"]
-    pill = tgt["pill"]
-    wen = tgt["wen"]
-    threshold = max(0.0, float(tgt.get("before_hours") or 0)) * 60
-    res = {"name": name, "fed": False, "remain": None, "due": None, "note": ""}
-    info = next((i for i in infos if i["title"] == name), None)
-    if not info:
-        res["note"] = "未找到卡片"
-        return res
-    remain = _buff_remaining_minutes(info["text"])
-    res["remain"] = remain
-    if not pill:
-        res["note"] = "未配置喂食丹药"
-        res["due"] = now + 6 * 3600
-        return res
+def _card_pill(page, beast_name):
+    """从喂食弹窗里读出该灵兽能吃的丹药名；没有对应丹药返回 None。"""
     try:
-        opts = _feed_options(page, name, pill)
+        return page.evaluate(
+            """(args) => {
+            const [name, known] = args;
+            for (const f of document.querySelectorAll("form[action$='/feed']")) {
+                let p = f, modal = '';
+                for (let i = 0; i < 10 && p; i++) {
+                    const t = p.textContent || '';
+                    if (t.includes('喂食 ')) { modal = t; break; }
+                    p = p.parentElement;
+                }
+                if (!modal.includes('喂食 ' + name)) continue;
+                const text = f.textContent || '';
+                for (const pill of known) {
+                    if (text.includes(pill)) return pill;
+                }
+            }
+            return null;
+            }""",
+            [beast_name, list(BEAST_RECIPES)],
+        )
     except Exception:
-        opts = []
-    if not opts:
-        res["note"] = f"缺少{pill}"
-        if remain is not None and remain <= threshold:
-            res["due"] = now + 1800
-        elif remain is not None:
-            res["due"] = now + max(30, remain - threshold) * 60
-        else:
-            res["due"] = now + 6 * 3600
-        log.info("灵兽：%s 缺少 %s，暂不喂食；下次 %s 再检查",
-                 name, pill, fmt_epoch(res["due"]))
-        return res
-    if remain is None:
-        log.info("灵兽：%s 未读到加持剩余（可能已失效），准备喂食", name)
-    elif remain > threshold:
-        res["due"] = now + max(30, remain - threshold) * 60
-        return res
+        return None
 
-    out = bool(info.get("out"))
-    elapsed = int(info.get("minutes") or 0)
-    time_to_cap = max(0, cap - elapsed)
-    if out and remain is not None and time_to_cap > 5 and remain > time_to_cap + 30:
-        res["due"] = now + time_to_cap * 60
-        res["note"] = f"将在本次寻药结算后喂食（约{time_to_cap}分钟）"
-        return res
-    if out:
-        card = _beast_card(page, name)
-        end_btn = _first_enabled(_btn(page, r"结束寻药", card)) if card else None
-        if end_btn:
-            end_btn.click()
+
+def _sell_plain_pills_note(b, cfg, msg):
+    if not cfg.get("sell_plain_pills"):
+        return msg
+    from .sell import sell_plain_beast_pills
+
+    name = b.account.get("name") or b.account.get("account")
+    keep = int(cfg.get("sell_plain_pills_keep", 1) or 1)
+    try:
+        res = sell_plain_beast_pills(name, keep=keep)
+    except Exception as e:
+        log.error("[%s] 无纹灵兽丹药出售异常：%s", name, e)
+        return f"{msg}；出售异常 {e}"
+    ok = [x for x in res["sold"] if x["ok"]]
+    if not ok:
+        return f"{msg}；无纹灵兽丹药无可售"
+    detail = "、".join(f"{x['name']}×{x['qty']}" for x in ok)
+    return f"{msg}；已售无纹 {detail}（+{res['total']} 灵石）"
+
+
+def _beast_rows(page):
+    rows = []
+    for info in _cards_info(page):
+        name = info["title"]
+        pill = _card_pill(page, name)
+        usable = False
+        if pill:
+            try:
+                usable = bool(_usable_feed_opts(_feed_options(page, name, pill)))
+            except Exception:
+                usable = False
+        rows.append({
+            "name": name,
+            "pill": pill if usable else None,
+            "remain": _buff_remaining_minutes(info["text"]),
+            "out": bool(info.get("out")),
+            "minutes": int(info.get("minutes") or 0),
+        })
+    return rows
+
+
+def feed_all_beasts(b, cfg, state):
+    """每日统一喂食：一键结束寻药 → 逐只喂食（有丹药的）→ 一键派出寻药。"""
+    b.goto("/pet", wait_ms=1800)
+    page = b.page
+    tab = page.get_by_role("link", name=re.compile("我的灵兽"))
+    if tab.count():
+        try:
+            tab.first.click()
+            page.wait_for_timeout(1000)
+        except Exception:
+            pass
+
+    rows = _beast_rows(page)
+    if not rows:
+        return "未找到灵兽卡片"
+
+    parts = []
+    if any(r["out"] for r in rows):
+        if _click_first(page, r"^一键结束寻药$"):
             page.wait_for_timeout(2200)
-            m = re.search(r"本次寻药[^\n]*", b.body())
-            log.info("灵兽：为喂食结束寻药%s", ("：" + m.group(0)) if m else "")
             b.goto("/pet", wait_ms=1500)
-            infos = _cards_info(page)
-            info = next((i for i in infos if i["title"] == name), None)
-            remain = _buff_remaining_minutes(info["text"]) if info else remain
-            res["remain"] = remain
+            page = b.page
+            rows = _beast_rows(page)
+            parts.append("一键结束寻药")
         else:
-            res["note"] = "寻药中但未找到结束按钮"
-            res["due"] = now + 1800
-            return res
-    if info and info.get("out"):
-        res["note"] = "仍处于寻药中，暂不喂食"
-        res["due"] = now + 1800
-        return res
-    before = remain
-    submitted = _feed_for_upgrade_or_buff(page, name, pill, wen)
-    if submitted:
-        b.goto("/pet", wait_ms=1500)
-        infos = _cards_info(page)
-        info = next((i for i in infos if i["title"] == name), None)
-        after = _buff_remaining_minutes(info["text"]) if info else None
-        if after is not None and (before is None or after > before + 30 or after >= 1200):
-            res["fed"] = True
-            res["remain"] = after
-            state["last_feed_at"] = now_str()
-            log.info("灵兽：%s 喂食成功，加持剩余 %s 分钟", name, after)
+            parts.append("未找到「一键结束寻药」")
+
+    targets = [(r["name"], r["pill"]) for r in rows if r["pill"] and not r["out"]]
+    fed = []
+    for name, pill in targets:
+        if _feed_for_upgrade_or_buff(page, name, pill):
+            fed.append(name)
+            b.goto("/pet", wait_ms=1500)
+            page = b.page
+
+    rows = _beast_rows(page)
+    if any(not r["out"] for r in rows):
+        if _click_first(page, r"^一键派出寻药$"):
+            page.wait_for_timeout(2200)
+            b.goto("/pet", wait_ms=1200)
+            rows = _beast_rows(b.page)
+            parts.append("一键派出寻药")
         else:
-            log.warning("灵兽：%s 喂食提交后加成未恢复（前 %s，后 %s），改用可见弹窗重试",
-                        name, before, after)
-            if _feed_visible_any(page, name, pill):
-                b.goto("/pet", wait_ms=1500)
-                infos = _cards_info(page)
-                info = next((i for i in infos if i["title"] == name), None)
-                after = _buff_remaining_minutes(info["text"]) if info else None
-                if after is not None and (before is None or after > before or after >= 1200):
-                    res["fed"] = True
-                    res["remain"] = after
-                    state["last_feed_at"] = now_str()
-                    log.info("灵兽：%s 喂食成功（可见弹窗），加持剩余 %s 分钟", name, after)
-    if res["fed"]:
-        r2 = res["remain"]
-        res["due"] = now + (max(30, r2 - threshold) * 60 if r2 is not None else 6 * 3600)
-    else:
-        res["note"] = res["note"] or "喂食未成功"
-        res["due"] = now + 1800
-    return res
+            parts.append("一键派出寻药不可用")
+
+    parts.append("已喂食 " + "、".join(fed) if fed else "本次未喂食成功")
+    for r in rows:
+        if not r["pill"]:
+            parts.append(f"{r['name']} 无可用丹药")
+        elif r["remain"] is not None:
+            parts.append(f"{r['name']} 加持 {r['remain'] / 60:.1f} 小时")
+
+    state["last_feed_at"] = now_str()
+    _set_due(state, "beast", now_epoch())
+    msg = "；".join(parts)
+    log.info("灵兽统一喂食：%s", msg)
+    if targets and not fed:
+        raise RuntimeError("本次未喂食成功：" + "、".join(n for n, _ in targets))
+    return msg
 
 
 def do_beast(b, cfg, state):
     now = now_epoch()
-    cap = int(cfg.get("cap_hours", 6)) * 60
-    targets = _beast_targets(cfg)
 
     b.goto("/pet", wait_ms=1800)
     page = b.page
@@ -2152,33 +2229,14 @@ def do_beast(b, cfg, state):
         _set_due(state, "beast", now + 3600)
         return "未找到灵兽卡片"
 
-    parts = []
-    feed_dues = []
-    fed_any = False
-    for tgt in targets:
-        res = _manage_beast_target(b, page, infos, tgt, cap, state)
-        infos = _cards_info(page)
-        if res["fed"]:
-            fed_any = True
-            parts.append(f"{tgt['name']} 已喂食")
-        elif res["note"]:
-            parts.append(f"{tgt['name']} {res['note']}")
-        elif res["remain"] is not None:
-            parts.append(f"{tgt['name']} 加持 {res['remain'] / 60:.1f} 小时")
-        if res.get("due"):
-            feed_dues.append(res["due"])
-
     results, dues = _beast_all_actions(b, cfg, infos)
     if results:
         ad = _get_due(state, "alchemy")
         _set_due(state, "alchemy", min(ad, now_epoch() + 90) if ad else now_epoch() + 90)
-    dispatch_due = min(dues) if dues else now + 6 * 3600
-    due = min([d for d in [dispatch_due] + feed_dues if d])
+    due = min(dues) if dues else now + 6 * 3600
     _set_due(state, "beast", due)
 
-    head = "；".join(parts) if parts else "灵兽均在正常寻药"
-    if results:
-        head += "；" + "；".join(results)
-    msg = f"{head}；{'已喂食' if fed_any else '本次未喂食'}；下次 {fmt_epoch(due)}"
+    head = "；".join(results) if results else "灵兽均在正常寻药"
+    msg = f"{head}；喂食由每日定时任务统一执行；下次 {fmt_epoch(due)}"
     log.info("灵兽：%s", msg)
-    return msg
+    return _sell_plain_pills_note(b, cfg, msg)

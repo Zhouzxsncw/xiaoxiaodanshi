@@ -40,8 +40,17 @@ def main(argv=None):
 
     w = sub.add_parser("web", help="启动本地实时状态面板")
     w.add_argument("--host", default="127.0.0.1")
-    w.add_argument("--port", type=int, default=8765)
+    w.add_argument("--port", type=int, default=8766)
     w.add_argument("--open", action="store_true", help="自动打开浏览器")
+
+    tr = sub.add_parser("trade", help="丹盟交易：小号上架 3/4 级灵兽种子，大号购买")
+    tr.add_argument("action", choices=["status", "list", "buy", "run"])
+    tr.add_argument("--main", help="主号（默认取 config/trade.json）")
+    tr.add_argument("--sellers", help="小号列表，逗号分隔（默认取 config/trade.json）")
+    tr.add_argument("--budget", type=int, help="本轮购买预算（灵石）")
+    tr.add_argument("--keep", type=int, help="小号每种种子保留量")
+    tr.add_argument("--lot-cap", type=int, help="单笔挂单数量上限")
+    tr.add_argument("--dry-run", action="store_true", help="只输出上架计划，不真正上架")
 
     args = p.parse_args(argv)
     if args.cmd == "run":
@@ -74,6 +83,17 @@ def main(argv=None):
     elif args.cmd == "web":
         from .web import serve
         serve(args.host, args.port, args.open)
+    elif args.cmd == "trade":
+        from . import trade
+        sellers = [s.strip() for s in args.sellers.split(",") if s.strip()] if args.sellers else None
+        if args.action == "status":
+            print(trade.trade_status(args.main, sellers))
+        else:
+            print(trade.run_transfer(
+                main=args.main, sellers=sellers, budget=args.budget,
+                keep=args.keep, lot_cap=args.lot_cap, dry_run=args.dry_run,
+                list_only=args.action == "list", buy_only=args.action == "buy",
+            ))
     else:
         p.print_help()
         return 1

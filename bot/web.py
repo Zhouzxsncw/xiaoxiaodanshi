@@ -12,6 +12,7 @@ from .advice import poll_all_advice, start_advice_poller
 from .live import poll_all, start_poller
 from .runner import TASKS, _cfg_for, _due_at, _enabled
 from .sell import sell_advice_for
+from .trade import load_trade_cfg, run_transfer
 from .util import (
     BASE_DIR,
     STATE_DIR,
@@ -23,6 +24,45 @@ from .util import (
     pid_alive,
     setup_logging,
 )
+
+TRADE_LOCK = threading.Lock()
+
+
+DESKTOP_PROCS = ("gnome-shell", "gnome-session", "xfce4-session", "plasmashell",
+                 "mate-session", "Xorg")
+DISPLAY_KEYS = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY")
+
+
+def _display_env():
+    """面板常驻在无图形会话的服务里，打开可视窗口前补上桌面会话的显示环境。"""
+    env = {k: os.environ[k] for k in DISPLAY_KEYS if os.environ.get(k)}
+    if env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"):
+        return env
+    uid = os.getuid()
+    best = None
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                raw = f.read()
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().decode("utf-8", "replace")
+        except Exception:
+            continue
+        items = dict(x.split("=", 1) for x in raw.decode("utf-8", "replace").split("\0")
+                     if "=" in x)
+        if not items.get("DISPLAY") and not items.get("WAYLAND_DISPLAY"):
+            continue
+        score = sum(2 for k in DESKTOP_PROCS if k in cmd) + (1 if items.get("XAUTHORITY") else 0)
+        if best is None or score > best[0]:
+            best = (score, items)
+    if best:
+        items = best[1]
+        return {k: items[k] for k in DISPLAY_KEYS if items.get(k)}
+    return env
 
 
 def _log_tail(n=25):
@@ -103,7 +143,7 @@ def build_status():
             kind, kind_label = "manual", "手动操作中"
         elif errors:
             kind, kind_label = "error", "异常"
-        elif hb_age is not None and hb_age > 180:
+        elif hb_age is not None and hb_age > 600:
             kind, kind_label = "offline", "离线"
         else:
             kind, kind_label = "ok", "正常"
@@ -140,6 +180,15 @@ def build_status():
         overall = "captcha"
     elif any(a["kind"] in ("error", "offline") for a in accs):
         overall = "error"
+    try:
+        tcfg = load_trade_cfg()
+        trade = {
+            "budget": int(tcfg.get("daily_budget_stones", 10000)),
+            "main": tcfg.get("main"),
+            "sellers": tcfg.get("sellers") or [],
+        }
+    except Exception:
+        trade = {"budget": 10000, "main": None, "sellers": []}
     return {
         "now": now_str(),
         "now_epoch": time.time(),
@@ -149,6 +198,7 @@ def build_status():
         "captcha_mtime": cap_mtime,
         "overall": overall,
         "accounts": accs,
+        "trade": trade,
         "log_tail": _log_tail(),
     }
 
@@ -230,6 +280,7 @@ pre{background:var(--card2);border:1px solid var(--line);border-radius:12px;padd
 .modal img{width:100%;border-radius:10px;background:#fff;display:block;margin-bottom:10px}
 .modal .line{display:flex;gap:8px}
 .modal input{flex:1;background:#0a1320;border:1px solid var(--line);border-radius:10px;padding:10px 12px;color:var(--text);font-size:16px;letter-spacing:6px;text-align:center;outline:none}
+.modal input.trade-input{font-size:14px;letter-spacing:0;text-align:left;padding:8px 12px}
 .modal button{background:var(--green2);border:0;color:#fff;border-radius:10px;padding:0 16px;font-size:14px;font-weight:600;cursor:pointer}
 .modal button:disabled{opacity:.5;cursor:default}
 .msg{margin-top:8px;font-size:12px;color:var(--amber);min-height:18px}
@@ -243,6 +294,7 @@ button.ghost:hover{color:var(--text);border-color:rgba(255,255,255,.2)}
     <h1>小小丹师 · 挂机面板 <small id="subtitle">状态与建议每 10 分钟同步 · 立即刷新可即时更新</small></h1>
   </div>
   <div class="head-right">
+    <button class="ghost" onclick="openTrade()" id="tradeBtn">丹盟输送</button>
     <button class="ghost" onclick="refreshNow()" id="refreshBtn">立即刷新</button>
     <span id="heartbeat" class="muted">心跳 —</span>
     <span id="updated" class="muted">—</span>
@@ -287,11 +339,29 @@ button.ghost:hover{color:var(--text);border-color:rgba(255,255,255,.2)}
   </div>
 </div>
 
+<div id="tradeOverlay" class="overlay">
+  <div class="modal sell-modal">
+    <h3>丹盟输送 · 手动触发</h3>
+    <p id="tradeTip">小号先上架种子，主号再买入；真实交易，不可撤销。</p>
+    <div class="line">
+      <input id="tradeBudget" class="trade-input" type="number" min="1" step="1000">
+      <button id="tradePreview" onclick="previewTrade()">预览计划</button>
+    </div>
+    <div class="sell-scroll"><div id="tradeItems"></div></div>
+    <div class="msg" id="tradeMsg"></div>
+    <div class="line" style="margin-top:12px;justify-content:flex-end">
+      <button class="ghost" onclick="closeTrade()">取消</button>
+      <button id="tradeConfirm" onclick="confirmTrade()" disabled>确认输送</button>
+    </div>
+  </div>
+</div>
+
 <script>
 let DATA = null;
 let COUNTDOWN = {};
 let logsOpen = true;
 let SELL_ACCOUNT = null;
+let TRADE_PLAN = null;
 const REFRESH_MS = 10000;
 const ADVICE_OPEN = new Set();
 
@@ -555,6 +625,98 @@ async function confirmSell(){
     btn.disabled=false; btn.textContent='重试';
   }
 }
+function tradeBudget(){
+  const v=parseInt(document.getElementById('tradeBudget').value||'0',10);
+  return v>0?v:0;
+}
+function openTrade(){
+  TRADE_PLAN=null;
+  const d=(DATA&&DATA.trade)||{};
+  document.getElementById('tradeBudget').value=d.budget||20000;
+  document.getElementById('tradeItems').innerHTML='';
+  document.getElementById('tradeMsg').textContent='';
+  const c=document.getElementById('tradeConfirm'); c.disabled=true; c.textContent='确认输送';
+  const p=document.getElementById('tradePreview'); p.disabled=false; p.textContent='预览计划';
+  document.getElementById('tradeOverlay').classList.add('show');
+}
+function closeTrade(){
+  document.getElementById('tradeOverlay').classList.remove('show');
+  TRADE_PLAN=null;
+}
+function renderTrade(res, executed){
+  const wrap=document.getElementById('tradeItems'); wrap.innerHTML='';
+  const add=(html)=>{const d=document.createElement('div'); d.innerHTML=html; wrap.append(d);};
+  const mark=(x)=> executed ? (x.ok? ' <b style="color:var(--green)">成功</b>' : ' <b style="color:var(--red)">失败'+(x.error?('：'+esc(x.error)):'')+'</b>') : '';
+  add('<div class="sell-sec">主号 '+esc(res.main)+'（'+esc(res.main_name||'—')+'） · 小号 '+esc((res.sellers||[]).join('、'))+'</div>');
+  (res.recipe_targets||[]).forEach(t=>{
+    add('<div class="sell-item"><span>'+esc(t.recipe)+' Lv'+t.level+'</span><span>可炼 '+t.before+' → '+t.after+'（'+t.cost+' 灵石）</span></div>');
+  });
+  const listed=res.listed||[];
+  add('<div class="sell-sub">'+(executed?'上架':'上架计划')+' '+listed.length+' 单，'+(res.plan_cost||0)+' 灵石</div>');
+  listed.forEach(x=>{
+    add('<div class="sell-item"><span>'+esc(x.seller)+' · '+esc(x.seed)+' ×'+x.qty+'</span><span>'+x.price+' × '+x.qty+' = <b>'+(x.qty*x.price)+'</b>'+mark(x)+'</span></div>');
+  });
+  const buy=res.buy||{};
+  const bought=buy.bought||[];
+  if(!executed && !bought.length){
+    add('<div class="sell-sub">预计买入：按上架计划买入，约 '+(res.plan_cost||0)+' 灵石（确认后执行）</div>');
+  }else{
+    add('<div class="sell-sub">'+(executed?'买入':'预计买入')+' '+bought.length+' 笔，'+(buy.spent||0)+' 灵石</div>');
+    bought.forEach(x=>{
+      add('<div class="sell-item"><span>'+esc(x.seller)+' · '+esc(x.name)+' ×'+x.qty+'</span><span>'+x.price+' × '+x.qty+' = <b>'+x.cost+'</b>'+mark(x)+'</span></div>');
+    });
+  }
+  if((res.truncated||[]).length){
+    add('<div class="sell-sec">槽位或小号库存不足，未列完：'+esc(res.truncated.map(t=>t.join(' ×')).join('、'))+'</div>');
+  }
+}
+async function previewTrade(){
+  const budget=tradeBudget();
+  const msg=document.getElementById('tradeMsg');
+  if(!budget){ msg.textContent='请输入大于 0 的灵石预算'; return; }
+  const p=document.getElementById('tradePreview');
+  const c=document.getElementById('tradeConfirm');
+  p.disabled=true; p.textContent='预览中…'; c.disabled=true;
+  msg.textContent='正在读取丹盟与库存，请稍候…';
+  try{
+    const r=await fetch('/api/trade/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({budget})});
+    const j=await r.json();
+    if(j.ok){
+      TRADE_PLAN={budget};
+      renderTrade(j.result,false);
+      c.disabled=false;
+      msg.textContent='预览完成，确认后才会真正上架与买入。';
+    }else{
+      msg.textContent='预览失败：'+(j.error||'未知错误');
+    }
+  }catch(e){ msg.textContent='预览请求失败：'+e; }
+  p.disabled=false; p.textContent='重新预览';
+}
+async function confirmTrade(){
+  if(!TRADE_PLAN) return;
+  const budget=TRADE_PLAN.budget;
+  const c=document.getElementById('tradeConfirm');
+  const msg=document.getElementById('tradeMsg');
+  c.disabled=true; c.textContent='输送中…';
+  msg.textContent='正在上架并买入，可能需要几分钟…';
+  try{
+    const r=await fetch('/api/trade/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({budget})});
+    const j=await r.json();
+    if(j.ok){
+      renderTrade(j.result,true);
+      msg.textContent='输送完成：花费 '+((j.result.buy||{}).spent||0)+' 灵石。';
+      c.textContent='已完成';
+      TRADE_PLAN=null;
+      await poll();
+    }else{
+      msg.textContent='输送失败：'+(j.error||'未知错误');
+      c.disabled=false; c.textContent='重试';
+    }
+  }catch(e){
+    msg.textContent='输送请求失败：'+e;
+    c.disabled=false; c.textContent='重试';
+  }
+}
 async function openGame(name, btn){
   const old=btn.textContent;
   btn.disabled=true; btn.textContent='正在打开…';
@@ -677,20 +839,72 @@ class Handler(BaseHTTPRequestHandler):
             minutes = obj.get("minutes")
             if minutes:
                 cmd += ["--minutes", str(minutes)]
+            env = os.environ.copy()
+            env.update(_display_env())
+            err_path = BASE_DIR / "logs" / "open-stderr.log"
             try:
-                subprocess.Popen(
+                errlog = open(err_path, "ab")
+            except Exception:
+                errlog = subprocess.DEVNULL
+            try:
+                proc = subprocess.Popen(
                     cmd,
                     cwd=str(BASE_DIR),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    stdout=errlog,
+                    stderr=errlog,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     start_new_session=(os.name != "nt"),
                 )
             except Exception as e:
                 self._json({"ok": False, "error": str(e)}, 500)
                 return
-            log.info("面板请求打开手动窗口：%s", name)
+            finally:
+                if errlog is not subprocess.DEVNULL:
+                    errlog.close()
+            time.sleep(2)
+            if proc.poll() is not None:
+                tail = ""
+                try:
+                    with open(err_path, "r", encoding="utf-8", errors="replace") as f:
+                        tail = f.read()[-400:].strip()
+                except Exception:
+                    pass
+                if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
+                    tail = "未检测到图形会话（DISPLAY），请先登录桌面后再试" + (
+                        f"；{tail}" if tail else "")
+                log.error("手动窗口启动失败：%s（%s）", name, tail)
+                self._json({"ok": False, "error": f"手动窗口启动失败：{tail}"}, 500)
+                return
+            log.info("面板请求打开手动窗口：%s（DISPLAY=%s）", name, env.get("DISPLAY") or "-")
             self._json({"ok": True})
+        elif self.path.startswith("/api/trade/preview") or self.path.startswith("/api/trade/run"):
+            dry = self.path.startswith("/api/trade/preview")
+            obj = {}
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b"{}"
+                obj = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                obj = {}
+            try:
+                budget = int(obj.get("budget"))
+            except Exception:
+                budget = 0
+            if budget <= 0:
+                self._json({"ok": False, "error": "请输入大于 0 的灵石预算"}, 400)
+                return
+            if not TRADE_LOCK.acquire(blocking=False):
+                self._json({"ok": False, "error": "已有输送任务在执行"}, 409)
+                return
+            try:
+                result = run_transfer(budget=budget, dry_run=dry)
+                self._json({"ok": True, "result": result})
+            except Exception as e:
+                log.error("丹盟输送%s失败：%s", "预览" if dry else "执行", e)
+                self._json({"ok": False, "error": str(e)}, 500)
+            finally:
+                TRADE_LOCK.release()
         elif self.path.startswith("/api/captcha"):
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -715,7 +929,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def serve(host="127.0.0.1", port=8765, open_browser=False):
+def serve(host="127.0.0.1", port=8766, open_browser=False):
     setup_logging("web.log")
     start_poller()
     try:

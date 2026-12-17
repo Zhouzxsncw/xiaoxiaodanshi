@@ -13,6 +13,12 @@ CAPTCHA_PNG = STATE_DIR / "captcha.png"
 CAPTCHA_OVERRIDE = STATE_DIR / "captcha_override.txt"
 CAPTCHA_PENDING = STATE_DIR / "captcha_pending.json"
 
+NET_ERRORS = ("ERR_NAME_NOT_RESOLVED", "ERR_INTERNET_DISCONNECTED", "ERR_CONNECTION_RESET",
+              "ERR_CONNECTION_REFUSED", "ERR_CONNECTION_CLOSED", "ERR_NETWORK_CHANGED",
+              "ERR_TIMED_OUT", "ERR_ADDRESS_UNREACHABLE")
+NET_RETRIES = 3
+NET_BACKOFF = 4
+
 
 class GameBrowser:
     def __init__(self, account, auto):
@@ -93,7 +99,17 @@ class GameBrowser:
             if not path.startswith("/"):
                 path = "/" + path
             url = self.base + path
-        self.page.goto(url, wait_until="domcontentloaded")
+        for attempt in range(NET_RETRIES + 1):
+            try:
+                self.page.goto(url, wait_until="domcontentloaded")
+                break
+            except Exception as e:
+                if attempt >= NET_RETRIES or not any(k in str(e) for k in NET_ERRORS):
+                    raise
+                wait = NET_BACKOFF * (attempt + 1)
+                log.warning("网络异常，%s 秒后重试（%s/%s）：%s",
+                            wait, attempt + 1, NET_RETRIES, one_line(str(e), 120))
+                time.sleep(wait)
         self.page.wait_for_timeout(wait_ms)
         return self.page
 
@@ -251,7 +267,7 @@ class GameBrowser:
             )
         except Exception:
             pass
-        log.warning("需要人工验证码：账号 %s。可打开 http://127.0.0.1:8765 输入，"
+        log.warning("需要人工验证码：账号 %s。可打开 http://127.0.0.1:8766 输入，"
                     "或将 4 位数字写入 state/captcha_override.txt（图片：%s）",
                     pending["account"], CAPTCHA_PNG)
         deadline = time.time() + int(timeout)

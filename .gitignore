@@ -4,6 +4,7 @@ __pycache__/
 .launcher.lock
 config/accounts.json
 config/account.json
+config/trade.json
 state/
 logs/
 legacy-windows/

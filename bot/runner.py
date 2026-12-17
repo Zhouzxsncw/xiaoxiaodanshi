@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import threading
 import time
 import traceback
 from datetime import datetime
@@ -11,8 +12,10 @@ from .actions import (
     do_farm,
     do_gather,
     do_signin,
+    feed_all_beasts,
     force_switch_gather,
     probe_status,
+    refill_for_seed_shortage,
     _parse_recipes,
 )
 from .browser import GameBrowser
@@ -30,6 +33,7 @@ from .util import (
     log,
     now_epoch,
     now_str,
+    one_line,
     pid_alive,
     save_json,
     save_state,
@@ -79,11 +83,90 @@ def _cfg_for(auto, acct):
     return cfg
 
 
+_last_progress = {"ts": time.time()}
+
+
+def _touch():
+    _last_progress["ts"] = time.time()
+
+
+DAILY_JOB_HOUR = 23
+
+
+def _daily_markers():
+    return load_json(STATE_DIR / "daily-jobs.json", {}) or {}
+
+
+def _run_daily_jobs():
+    today = datetime.now().strftime("%Y-%m-%d")
+    st = _daily_markers()
+    if st.get("rewards_last") == today:
+        return
+    try:
+        from .daily import claim_all_rewards
+        res = claim_all_rewards()
+        log.info("每日任务领取：%s", res)
+    except Exception as e:
+        log.error("每日任务领取异常：%s", e)
+    st["rewards_last"] = today
+    save_json(STATE_DIR / "daily-jobs.json", st)
+
+
+def _daily_feed_pending(name, markers, now):
+    if now.hour < DAILY_JOB_HOUR:
+        return False
+    return (markers.get("feed_last") or {}).get(name) != now.strftime("%Y-%m-%d")
+
+
+def _run_daily_feed(b, name, cfg, state):
+    try:
+        msg = feed_all_beasts(b, cfg.get("beast", {}), state)
+        log.info("[%s] 每日统一喂食：%s", name, msg)
+    except Exception as e:
+        log.error("[%s] 每日统一喂食异常：%s", name, e)
+        return False
+    st = _daily_markers()
+    st.setdefault("feed_last", {})[name] = datetime.now().strftime("%Y-%m-%d")
+    save_json(STATE_DIR / "daily-jobs.json", st)
+    save_state(state, name)
+    return True
+
+
+def _start_daily_jobs():
+    def loop():
+        while True:
+            try:
+                now = datetime.now()
+                if now.hour >= DAILY_JOB_HOUR:
+                    today = now.strftime("%Y-%m-%d")
+                    st = _daily_markers()
+                    if st.get("rewards_last") != today:
+                        _run_daily_jobs()
+            except Exception as e:
+                log.warning("每日任务线程异常：%s", e)
+            time.sleep(30)
+
+    threading.Thread(target=loop, daemon=True, name="daily-jobs").start()
+
+
+def _start_watchdog(timeout):
+    def loop():
+        while True:
+            time.sleep(15)
+            idle = time.time() - _last_progress["ts"]
+            if idle > timeout:
+                log.error("巡检已 %s 秒无进展（疑似死循环），退出进程等待 systemd 重启", int(idle))
+                os._exit(1)
+
+    threading.Thread(target=loop, daemon=True, name="cycle-watchdog").start()
+
+
 def run_cycle(b, acct_name, auto, state, force=False):
     results = {}
     now = now_epoch()
 
     for key, name, cfg_key, fn in TASKS:
+        _touch()
         if not _enabled(auto, cfg_key):
             results[name] = "disabled"
             continue
@@ -100,6 +183,16 @@ def run_cycle(b, acct_name, auto, state, force=False):
             log.debug(traceback.format_exc())
             results[name] = f"error: {e}"
             state.setdefault("next_due", {})[key] = now + 600
+        if key == "farm" and state.get("farm_seed_starved"):
+            _touch()
+            try:
+                msg = refill_for_seed_shortage(b, auto, state)
+                if msg:
+                    log.info("[%s] 灵田缺种补货：%s", acct_name, msg)
+                    results["灵田补货"] = msg
+            except Exception as e:
+                log.error("[%s] 灵田缺种补货异常：%s", acct_name, e)
+                log.debug(traceback.format_exc())
         save_state(state, acct_name)
 
     enabled_keys = [k for k, _, ck, _ in TASKS if _enabled(auto, ck)]
@@ -190,6 +283,7 @@ def open_manual(account_name, minutes=0):
                     log.info("[%s] 配置目录被自动巡检占用，稍后重试（%s/15）", name, attempt)
                     time.sleep(3)
                     continue
+                log.error("[%s] 打开手动窗口失败：%s", name, one_line(msg, 300))
                 raise
         log.warning("[%s] 多次尝试后仍无法打开手动窗口", name)
         return False
@@ -272,14 +366,24 @@ def run_loop():
     names = [a["name"] for a in accounts if a.get("enabled", True)]
     log.info("机器人启动（多账号定时排程）：%s，单次最长休眠=%ss", "、".join(names), max_sleep)
     maybe_safe_cleanup()
+    watchdog_timeout = int(auto.get("cycle_timeout_seconds", 1800) or 1800)
+    _start_watchdog(watchdog_timeout)
+    log.info("巡检看门狗：单个任务超过 %s 秒无进展将退出并自动重启", watchdog_timeout)
+    _start_daily_jobs()
+    log.info("每日任务：每天 %s:00 领取每日奖励；全部账号统一喂食灵兽（丹盟输送改为面板手动触发）",
+             DAILY_JOB_HOUR)
 
+    _touch()
     while True:
+        _touch()
         _write_heartbeat(now_epoch() + max_sleep)
         wakes = []
         for acct in accounts:
+            _touch()
             if not acct.get("enabled", True):
                 continue
             name = acct["name"]
+            _write_heartbeat(now_epoch() + max_sleep)
             if _manual_active(name):
                 log.info("[%s] 手动操作中，跳过自动巡检", name)
                 wakes.append(now_epoch() + 600)
@@ -288,13 +392,19 @@ def run_loop():
             cfg = _cfg_for(auto, acct)
             state = load_state(name)
             due = _earliest_due(state, cfg)
-            if due <= now_epoch() + 1:
+            feed_due = _daily_feed_pending(name, _daily_markers(), datetime.now())
+            if feed_due or due <= now_epoch() + 1:
                 log.info("===== [%s] 开始巡检 =====", name)
                 try:
                     with GameBrowser(acct, cfg) as b:
                         b.ensure_login()
                         b.save_cookies()
-                        run_cycle(b, name, cfg, state)
+                        if feed_due:
+                            _touch()
+                            _run_daily_feed(b, name, cfg, state)
+                            _touch()
+                        if feed_due or due <= now_epoch() + 1:
+                            run_cycle(b, name, cfg, state)
                         b.save_cookies()
                 except Exception as e:
                     log.error("[%s] 巡检异常：%s", name, e)
@@ -306,10 +416,13 @@ def run_loop():
             wakes.append(due)
 
         next_due = min(wakes) if wakes else now_epoch() + 600
+        if any(_daily_feed_pending(n, _daily_markers(), datetime.now()) for n in names):
+            next_due = min(next_due, now_epoch() + 300)
         wait = min(max(10, next_due - now_epoch()), max_sleep)
         deadline = now_epoch() + wait
         log.info("休眠 %s 分钟，%s 后继续", round(wait / 60, 1), fmt_epoch(deadline))
         while now_epoch() < deadline:
+            _touch()
             _write_heartbeat(deadline)
             time.sleep(min(30, max(1, deadline - now_epoch())))
 

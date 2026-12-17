@@ -243,11 +243,8 @@ DEFAULT_AUTOMATION = {
     "beast": {
         "enabled": True,
         "cap_hours": 6,
-        "beast_name": "云苌鹿",
-        "feed_pill": "青苌滋元丹",
-        "feed_wen": 0,
-        "feed_qty": 1,
-        "feed_before_hours": 8,
+        "sell_plain_pills": False,
+        "sell_plain_pills_keep": 1,
     },
     "companion": {
         "enabled": True,
