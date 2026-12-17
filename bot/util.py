@@ -252,6 +252,7 @@ DEFAULT_AUTOMATION = {
         "restart_margin_minutes": 2,
         "retry_minutes": 10,
         "idle_recheck_hours": 6,
+        "secret_realm": False,
     },
 }
 

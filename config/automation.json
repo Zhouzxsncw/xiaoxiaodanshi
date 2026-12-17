@@ -89,7 +89,8 @@
     "cap_hours": 6,
     "restart_margin_minutes": 2,
     "retry_minutes": 10,
-    "idle_recheck_hours": 6
+    "idle_recheck_hours": 6,
+    "secret_realm": false
   },
   "meditation": {
     "enabled": true,

@@ -117,6 +117,8 @@ class MigrationTests(unittest.TestCase):
         self.assertNotIn("feed_before_hours", auto["beast"])
         self.assertNotIn("unified_feed", auto["beast"])
         self.assertTrue(auto["companion"]["enabled"])
+        self.assertFalse(auto["companion"]["secret_realm"])
+        self.assertFalse(DEFAULT_AUTOMATION["companion"]["secret_realm"])
         self.assertEqual(auto["alchemy"]["count"], 1)
 
     def test_http_cookies_are_imported_once_into_a_fresh_profile(self):
@@ -338,6 +340,59 @@ class MigrationTests(unittest.TestCase):
         self.assertAlmostEqual(_dispatch_due(360, 357), now + 180, delta=5)
         self.assertAlmostEqual(_dispatch_due(360, 300), now + 3600, delta=5)
         self.assertAlmostEqual(_dispatch_due(360, 400), now + 60, delta=5)
+
+    def test_companion_secret_realm_uses_config_cap(self):
+        from bot.companion import _card_remain
+
+        text = "已静修 7 小时 1 分钟 / 上限 11 小时"
+        self.assertEqual(_card_remain(text, True, 360), (660, 239))
+        self.assertEqual(_card_remain(text, True, 360, force_cap=360), (360, 0))
+        self.assertEqual(_card_remain(text, False, 360, force_cap=360), (360, None))
+
+    def test_companion_secret_realm_cycle_order(self):
+        from bot import companion
+
+        def run(secret, active, enter_ok=True):
+            store = {"infos": [{"name": "猫猫", "active": active, "maxed": False,
+                                "remain": 0 if active else None, "cap": 360, "card": None}]}
+            calls = []
+
+            def snap(page, cap_cfg, force_cap=None):
+                return store["infos"]
+
+            def click(page, pattern):
+                calls.append(pattern)
+                if pattern == companion.REALM_ENTER and not enter_ok:
+                    return False
+                if pattern == companion.QUICK_END:
+                    store["infos"] = [dict(x, active=False, remain=None) for x in store["infos"]]
+                elif pattern == companion.QUICK_START:
+                    store["infos"] = [dict(x, active=True, remain=360) for x in store["infos"]]
+                return True
+
+            state = {}
+            with patch.object(companion, "_snapshot", snap), \
+                    patch.object(companion, "_click_global", click):
+                msg = companion.do_companion(
+                    FakeFarmBrowser({}), {"cap_hours": 6, "secret_realm": secret}, state)
+            return calls, state, msg
+
+        calls, state, _ = run(True, True)
+        self.assertEqual(calls, [companion.QUICK_END, companion.REALM_EXIT,
+                                 companion.REALM_ENTER, companion.QUICK_START])
+        self.assertAlmostEqual(state["next_due"]["companion"], time.time() + 358 * 60, delta=10)
+
+        calls, _, _ = run(True, False)
+        self.assertEqual(calls, [companion.REALM_ENTER, companion.QUICK_START])
+
+        calls, _, msg = run(True, False, enter_ok=False)
+        self.assertEqual(calls, [companion.REALM_ENTER, companion.QUICK_START])
+        self.assertIn("一键进入秘境不可用", msg)
+
+        calls, _, _ = run(False, False)
+        self.assertEqual(calls, [companion.QUICK_START])
+        calls, _, _ = run(False, True)
+        self.assertEqual(calls, [companion.QUICK_END, companion.QUICK_START])
 
     def test_active_sources_have_no_edge_or_windows_path_dependency(self):
         files = list((ROOT / "bot").glob("*.py")) + list((ROOT / "agent").glob("*.py"))

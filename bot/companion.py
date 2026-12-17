@@ -6,6 +6,10 @@ START_PATTERNS = (
     r"开始静修", r"开始修炼", r"继续静修", r"开始闭关", r"^静修$", r"^(?!结束).*静修.*$",
 )
 END_PATTERNS = (r"结束静修", r"结束修炼", r"领取静修", r"结算静修", r"领取奖励")
+REALM_ENTER = r"^一键进入秘境$"
+REALM_EXIT = r"^一键退出秘境$"
+QUICK_START = r"^一键静修$"
+QUICK_END = r"^一键结束静修$"
 
 
 def _elapsed_cap(text):
@@ -13,6 +17,13 @@ def _elapsed_cap(text):
     if not m:
         return None, None
     return parse_cn_minutes(m.group(1)), parse_cn_minutes(m.group(2))
+
+
+def _card_remain(text, active, cap_cfg, force_cap=None):
+    elapsed, cap = _elapsed_cap(text)
+    cap = force_cap if force_cap is not None else (cap if cap is not None else cap_cfg)
+    remain = max(0, cap - elapsed) if active and elapsed is not None else None
+    return cap, remain
 
 
 def _click_button(card, patterns):
@@ -37,7 +48,7 @@ def _end_cultivation(card):
     return _click_button(card, END_PATTERNS)
 
 
-def _snapshot(page, cap_cfg):
+def _snapshot(page, cap_cfg, force_cap=None):
     cards = page.locator("div.card.p-4")
     out = []
     for i in range(cards.count()):
@@ -54,9 +65,7 @@ def _snapshot(page, cap_cfg):
             continue
         maxed = "满级" in text
         active = "静修中" in text
-        elapsed, cap = _elapsed_cap(text)
-        cap = cap if cap is not None else cap_cfg
-        remain = max(0, cap - elapsed) if active and elapsed is not None else None
+        cap, remain = _card_remain(text, active, cap_cfg, force_cap)
         out.append({
             "card": card,
             "name": name,
@@ -87,15 +96,61 @@ def _click_global(page, pattern):
     return False
 
 
+def _realm_start(page, cap_cfg, force_cap, results):
+    """空闲道侣：一键进入秘境 → 一键静修。"""
+    idle_now = [x for x in _snapshot(page, cap_cfg, force_cap)
+                if not x["active"] and not x["maxed"]]
+    if not idle_now:
+        return
+    if _click_global(page, REALM_ENTER):
+        results.append("一键进入秘境")
+    else:
+        results.append("一键进入秘境不可用")
+    if _click_global(page, QUICK_START):
+        results.append("一键静修已启动 %s 个道侣" % len(idle_now))
+        return
+    started = 0
+    for x in [x for x in _snapshot(page, cap_cfg, force_cap)
+              if not x["active"] and not x["maxed"]]:
+        if _start_cultivation(x["card"]):
+            page.wait_for_timeout(1200)
+            started += 1
+    results.append("已逐卡启动闲置道侣" if started else "未能启动静修")
+
+
+def _realm_cycle(page, cap_cfg, force_cap, results):
+    """到点：一键结束静修 → 一键退出秘境；随后空闲道侣一键进入秘境 → 一键静修。"""
+    infos = _snapshot(page, cap_cfg, force_cap)
+    act = [x for x in infos if x["active"]]
+    capped = [x for x in act if x["remain"] is not None and x["remain"] <= 0]
+    if capped:
+        if len(capped) == len(act) and _click_global(page, QUICK_END):
+            results.append("一键结束静修")
+        else:
+            n = 0
+            for x in capped:
+                if _end_cultivation(x["card"]):
+                    page.wait_for_timeout(1600)
+                    n += 1
+            results.append("已结束 %s 个到点道侣" % n if n else "到点道侣结束失败")
+        if _click_global(page, REALM_EXIT):
+            results.append("一键退出秘境")
+        else:
+            results.append("一键退出秘境不可用")
+    _realm_start(page, cap_cfg, force_cap, results)
+
+
 def do_companion(b, cfg, state):
-    """用一键静修/一键结束维护全部道侣；只重开静修，不自动寻找、安置或赠丹。"""
+    """用一键静修/一键结束维护全部道侣；secret_realm 账号额外一键进入/退出秘境。"""
     cap_cfg = int(cfg.get("cap_hours", 6) or 6) * 60
     margin = int(cfg.get("restart_margin_minutes", 2) or 0)
     retry = int(cfg.get("retry_minutes", 10) or 10)
+    secret = bool(cfg.get("secret_realm"))
+    force_cap = cap_cfg if secret else None
 
     b.goto("/companion", wait_ms=1500)
     page = b.page
-    infos = _snapshot(page, cap_cfg)
+    infos = _snapshot(page, cap_cfg, force_cap)
     if not infos:
         due = now_epoch() + float(cfg.get("idle_recheck_hours", 6) or 6) * 3600
         state.setdefault("next_due", {})["companion"] = due
@@ -104,65 +159,67 @@ def do_companion(b, cfg, state):
         return msg
 
     results = []
+    if secret:
+        _realm_cycle(page, cap_cfg, force_cap, results)
+    else:
+        def active():
+            return [x for x in _snapshot(page, cap_cfg) if x["active"]]
 
-    def active():
-        return [x for x in _snapshot(page, cap_cfg) if x["active"]]
+        def idle():
+            return [x for x in _snapshot(page, cap_cfg) if not x["active"] and not x["maxed"]]
 
-    def idle():
-        return [x for x in _snapshot(page, cap_cfg) if not x["active"] and not x["maxed"]]
-
-    # 1) 有已到上限的，先逐卡结束；有闲置的同时只启动闲置
-    capped = [x for x in active() if x["remain"] is not None and x["remain"] <= 0]
-    pending_idle = idle()
-    if capped and pending_idle:
-        for x in capped:
-            if _end_cultivation(x["card"]):
-                page.wait_for_timeout(1600)
-        if _click_global(page, r"^一键静修$"):
-            results.append("一键静修已启动闲置道侣")
-        else:
-            for x in idle():
-                if _start_cultivation(x["card"]):
-                    page.wait_for_timeout(1200)
-            results.append("已启动闲置道侣")
-
-    # 2) 有闲置就走一键静修
-    idle_now = idle()
-    if idle_now:
-        if _click_global(page, r"^一键静修$"):
-            results.append("一键静修已启动 %s 个道侣" % len(idle_now))
-        else:
-            for x in idle_now:
-                if _start_cultivation(x["card"]):
-                    page.wait_for_timeout(1200)
-            results.append("已逐卡启动闲置道侣")
-
-    # 3) 全部在修且都到上限：一键结束 + 一键静修
-    act = active()
-    if act and all(x["remain"] is not None and x["remain"] <= 0 for x in act):
-        if _click_global(page, r"^一键结束静修$"):
-            results.append("一键结束静修")
-            if not _click_global(page, r"^一键静修$"):
+        # 1) 有已到上限的，先逐卡结束；有闲置的同时只启动闲置
+        capped = [x for x in active() if x["remain"] is not None and x["remain"] <= 0]
+        pending_idle = idle()
+        if capped and pending_idle:
+            for x in capped:
+                if _end_cultivation(x["card"]):
+                    page.wait_for_timeout(1600)
+            if _click_global(page, r"^一键静修$"):
+                results.append("一键静修已启动闲置道侣")
+            else:
                 for x in idle():
                     if _start_cultivation(x["card"]):
                         page.wait_for_timeout(1200)
-                results.append("已逐卡重新静修")
+                results.append("已启动闲置道侣")
+
+        # 2) 有闲置就走一键静修
+        idle_now = idle()
+        if idle_now:
+            if _click_global(page, r"^一键静修$"):
+                results.append("一键静修已启动 %s 个道侣" % len(idle_now))
             else:
-                results.append("一键静修已重新开始")
-        else:
-            for x in act:
-                if _end_cultivation(x["card"]):
-                    page.wait_for_timeout(1200)
-            if idle():
-                if _click_global(page, r"^一键静修$"):
-                    results.append("一键静修已重新开始")
-                else:
+                for x in idle_now:
+                    if _start_cultivation(x["card"]):
+                        page.wait_for_timeout(1200)
+                results.append("已逐卡启动闲置道侣")
+
+        # 3) 全部在修且都到上限：一键结束 + 一键静修
+        act = active()
+        if act and all(x["remain"] is not None and x["remain"] <= 0 for x in act):
+            if _click_global(page, r"^一键结束静修$"):
+                results.append("一键结束静修")
+                if not _click_global(page, r"^一键静修$"):
                     for x in idle():
                         if _start_cultivation(x["card"]):
                             page.wait_for_timeout(1200)
                     results.append("已逐卡重新静修")
+                else:
+                    results.append("一键静修已重新开始")
+            else:
+                for x in act:
+                    if _end_cultivation(x["card"]):
+                        page.wait_for_timeout(1200)
+                if idle():
+                    if _click_global(page, r"^一键静修$"):
+                        results.append("一键静修已重新开始")
+                    else:
+                        for x in idle():
+                            if _start_cultivation(x["card"]):
+                                page.wait_for_timeout(1200)
+                        results.append("已逐卡重新静修")
 
-    infos = _snapshot(page, cap_cfg)
+    infos = _snapshot(page, cap_cfg, force_cap)
     act = [x for x in infos if x["active"]]
     idle_now = [x for x in infos if not x["active"] and not x["maxed"]]
     maxed = [x for x in infos if x["maxed"]]
