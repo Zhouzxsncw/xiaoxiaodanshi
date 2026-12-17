@@ -341,23 +341,28 @@ class MigrationTests(unittest.TestCase):
         self.assertAlmostEqual(_dispatch_due(360, 300), now + 3600, delta=5)
         self.assertAlmostEqual(_dispatch_due(360, 400), now + 60, delta=5)
 
-    def test_companion_secret_realm_uses_config_cap(self):
+    def test_companion_cap_follows_page_limit(self):
         from bot.companion import _card_remain
 
         text = "已静修 7 小时 1 分钟 / 上限 11 小时"
         self.assertEqual(_card_remain(text, True, 360), (660, 239))
-        self.assertEqual(_card_remain(text, True, 360, force_cap=360), (360, 0))
-        self.assertEqual(_card_remain(text, False, 360, force_cap=360), (360, None))
+        self.assertEqual(_card_remain(text, False, 360), (660, None))
+        self.assertEqual(_card_remain("已静修 11 小时 / 上限 11 小时", True, 360), (660, 0))
+        self.assertEqual(_card_remain("已挂机 2 小时 16 分钟 / 上限 11 小时", True, 360), (660, 524))
 
     def test_companion_secret_realm_cycle_order(self):
         from bot import companion
 
-        def run(secret, active, enter_ok=True):
-            store = {"infos": [{"name": "猫猫", "active": active, "maxed": False,
-                                "remain": 0 if active else None, "cap": 360, "card": None}]}
+        def run(secret, active, enter_ok=True, with_realm=False):
+            infos = [{"name": "猫猫", "active": active, "maxed": False,
+                      "remain": 0 if active else None, "cap": 360, "card": None}]
+            if with_realm:
+                infos.append({"name": "疏月", "active": active, "maxed": False,
+                              "realm": True, "remain": 0 if active else None, "cap": 360, "card": None})
+            store = {"infos": infos}
             calls = []
 
-            def snap(page, cap_cfg, force_cap=None):
+            def snap(page, cap_cfg):
                 return store["infos"]
 
             def click(page, pattern):
@@ -366,6 +371,10 @@ class MigrationTests(unittest.TestCase):
                     return False
                 if pattern == companion.QUICK_END:
                     store["infos"] = [dict(x, active=False, remain=None) for x in store["infos"]]
+                elif pattern == companion.REALM_EXIT:
+                    store["infos"] = [dict(x, active=False, remain=None)
+                                      for x in store["infos"] if not x.get("realm")] or [
+                        dict(x, active=False, remain=None) for x in store["infos"]]
                 elif pattern == companion.QUICK_START:
                     store["infos"] = [dict(x, active=True, remain=360) for x in store["infos"]]
                 return True
@@ -378,9 +387,13 @@ class MigrationTests(unittest.TestCase):
             return calls, state, msg
 
         calls, state, _ = run(True, True)
-        self.assertEqual(calls, [companion.QUICK_END, companion.REALM_EXIT,
+        self.assertEqual(calls, [companion.QUICK_END,
                                  companion.REALM_ENTER, companion.QUICK_START])
         self.assertAlmostEqual(state["next_due"]["companion"], time.time() + 358 * 60, delta=10)
+
+        calls, _, _ = run(True, True, with_realm=True)
+        self.assertEqual(calls, [companion.QUICK_END, companion.REALM_EXIT,
+                                 companion.REALM_ENTER, companion.QUICK_START])
 
         calls, _, _ = run(True, False)
         self.assertEqual(calls, [companion.REALM_ENTER, companion.QUICK_START])
